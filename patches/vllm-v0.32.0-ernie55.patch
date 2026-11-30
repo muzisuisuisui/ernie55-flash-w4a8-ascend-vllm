@@ -1,0 +1,221 @@
+diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
+index b916d7d..9d4ee7c 100644
+--- a/vllm/config/speculative.py
++++ b/vllm/config/speculative.py
+@@ -1144,6 +1144,21 @@ class SpeculativeConfig:
+             )
+             self.method = "mtp"
+ 
++        if (
++            self.method == "dspark"
++            and self.target_model_config is not None
++            and self.target_model_config.hf_config.model_type == "ernie5_5_moe"
++            and self.model in (None, self.target_model_config.model)
++        ):
++            target_hf = self.target_model_config.hf_config
++            draft_width = getattr(target_hf, "dspark_block_size", None)
++            if not draft_width or not getattr(target_hf, "dspark_target_layer_ids", None):
++                raise ValueError("This ERNIE checkpoint does not declare a bundled DSpark draft")
++            if self.num_speculative_tokens is None:
++                self.num_speculative_tokens = draft_width
++            elif self.num_speculative_tokens > draft_width:
++                raise ValueError("ERNIE DSpark width exceeds the checkpoint's trained block size")
++
+         if self.model is None and self.num_speculative_tokens is not None:
+             if self.method == "mtp":
+                 if self.target_model_config is None:
+@@ -1429,6 +1444,18 @@ class SpeculativeConfig:
+                         "Qwen3DSparkModel"
+                     ]
+                     self.update_arch_()
++                elif (
++                    self.method == "dspark"
++                    and self.draft_model_config.model == self.target_model_config.model
++                    and self.target_model_config.hf_config.model_type == "ernie5_5_moe"
++                    and self.draft_model_config.hf_config.model_type == "ernie5_5_moe"
++                ):
++                    hf = self.draft_model_config.hf_config
++                    hf.architectures = ["Ernie5_5_MoeDSparkDraftModel"]
++                    hf.num_hidden_layers = len(hf.dspark_target_layer_ids)
++                    hf.is_causal = False
++                    self.draft_model_config.quantization = self.target_model_config.quantization
++                    self.update_arch_()
+                 elif self.method == "dspark" and (
+                     "Qwen3DSparkModel" not in self.draft_model_config.architectures
+                     and _QWEN3_OMNI_DSPARK_ARCHITECTURE
+diff --git a/vllm/transformers_utils/config.py b/vllm/transformers_utils/config.py
+index 9b4e9ec..3642f30 100644
+--- a/vllm/transformers_utils/config.py
++++ b/vllm/transformers_utils/config.py
+@@ -128,6 +128,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
+     **{"unlimited-ocr": "UnlimitedOCRConfig"},
+     unlimited_ocr="UnlimitedOCRConfig",
+     **{"deepseek_v41": "DeepseekV41Config"},
++    **{"ernie5_5_moe": "Ernie5_5Config"},
+     inkling_mm_model="InklingMMConfig",
+     inkling_model="InklingModelConfig",
+ )
+diff --git a/vllm/transformers_utils/configs/__init__.py b/vllm/transformers_utils/configs/__init__.py
+index 336b96c..83699f7 100644
+--- a/vllm/transformers_utils/configs/__init__.py
++++ b/vllm/transformers_utils/configs/__init__.py
+@@ -31,6 +31,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
+     "DeepseekVLV2Config": "vllm.transformers_utils.configs.deepseek_vl2",
+     "DeepseekV4Config": "vllm.transformers_utils.configs.deepseek_v4",
+     "DeepseekV41Config": "vllm.transformers_utils.configs.deepseek_v41",
++    "Ernie5_5Config": "vllm.transformers_utils.configs.ernie5_5",
+     "Dots3NoteConfig": "vllm.transformers_utils.configs.dots3_note",
+     "K3DSparkConfig": "vllm.transformers_utils.configs.k3_dspark",
+     "DotsOCRConfig": "vllm.transformers_utils.configs.dotsocr",
+diff --git a/vllm/transformers_utils/configs/ernie5_5.py b/vllm/transformers_utils/configs/ernie5_5.py
+new file mode 100644
+index 0000000..1b1696e
+--- /dev/null
++++ b/vllm/transformers_utils/configs/ernie5_5.py
+@@ -0,0 +1,134 @@
++# SPDX-License-Identifier: Apache-2.0
++from typing import Any
++
++from transformers import PreTrainedConfig
++
++
++class Ernie5_5Config(PreTrainedConfig):
++    """Config for ERNIE 5.5 hybrid HCA/DSA MoE (`Ernie5_5_MoeForCausalLM`, `ernie5_5_moe`)."""
++
++    model_type = "ernie5_5_moe"
++
++    def __init__(
++        self,
++        vocab_size: int = 201216,
++        hidden_size: int = 4096,
++        num_hidden_layers: int = 43,
++        num_attention_heads: int = 64,
++        num_key_value_heads: int = 1,
++        head_dim: int = 512,
++        q_lora_rank: int = 1024,
++        kv_lora_rank: int = 512,
++        qk_nope_head_dim: int = 448,
++        qk_rope_head_dim: int = 64,
++        o_groups: int = 8,
++        o_lora_rank: int = 1024,
++        sliding_window: int = 128,
++        compress_ratios: list[int] | None = None,
++        hybrid_mla_num_attention_heads: int = 64,
++        hybrid_mla_q_lora_rank: int = 1024,
++        hybrid_mla_kv_lora_rank: int = 512,
++        hybrid_mla_qk_nope_head_dim: int = 192,
++        hybrid_mla_qk_rope_head_dim: int = 64,
++        hybrid_mla_v_head_dim: int = 256,
++        index_n_heads: int = 64,
++        index_head_dim: int = 128,
++        index_topk: int = 2048,
++        enable_flashindexer: bool = False,
++        max_position_embeddings: int = 1048576,
++        rope_theta: float = 8000000.0,
++        compress_rope_theta: float = 160000.0,
++        rope_scaling: dict[str, Any] | None = None,
++        rope_parameters: dict[str, Any] | None = None,
++        rms_norm_eps: float = 1e-6,
++        hc_mult: int = 4,
++        hc_sinkhorn_iters: int = 20,
++        hc_eps: float = 1e-6,
++        intermediate_size: int = 14336,
++        moe_intermediate_size: int = 2048,
++        moe_latent_size: int = 2048,
++        n_routed_experts: int = 512,
++        n_shared_experts: int = 1,
++        num_experts_per_tok: int = 10,
++        first_k_dense_replace: int = 1,
++        routed_scaling_factor: float = 3.0,
++        norm_topk_prob: bool = True,
++        hidden_act: str = "situ",
++        activation_situ_beta: float = 4.0,
++        activation_situ_linear_beta: float = 25.0,
++        multimax: str | None = "lm_head",
++        num_nextn_predict_layers: int = 0,
++        tie_word_embeddings: bool = False,
++        **kwargs,
++    ):
++        self.vocab_size = vocab_size
++        self.hidden_size = hidden_size
++        self.num_hidden_layers = num_hidden_layers
++        self.num_attention_heads = num_attention_heads
++        self.num_key_value_heads = num_key_value_heads
++        self.head_dim = head_dim
++        self.q_lora_rank = q_lora_rank
++        self.kv_lora_rank = kv_lora_rank
++        self.qk_nope_head_dim = qk_nope_head_dim
++        self.qk_rope_head_dim = qk_rope_head_dim
++        self.o_groups = o_groups
++        self.o_lora_rank = o_lora_rank
++        self.sliding_window = sliding_window
++        self.compress_ratios = (
++            list(compress_ratios)
++            if compress_ratios is not None
++            else [128] * (num_hidden_layers + num_nextn_predict_layers)
++        )
++        self.hybrid_mla_num_attention_heads = hybrid_mla_num_attention_heads
++        self.hybrid_mla_q_lora_rank = hybrid_mla_q_lora_rank
++        self.hybrid_mla_kv_lora_rank = hybrid_mla_kv_lora_rank
++        self.hybrid_mla_qk_nope_head_dim = hybrid_mla_qk_nope_head_dim
++        self.hybrid_mla_qk_rope_head_dim = hybrid_mla_qk_rope_head_dim
++        self.hybrid_mla_v_head_dim = hybrid_mla_v_head_dim
++        self.index_n_heads = index_n_heads
++        self.index_head_dim = index_head_dim
++        self.index_topk = index_topk
++        self.enable_flashindexer = enable_flashindexer
++        self.max_position_embeddings = max_position_embeddings
++        self.rope_theta = rope_theta
++        self.compress_rope_theta = compress_rope_theta
++        self.rms_norm_eps = rms_norm_eps
++        self.hc_mult = hc_mult
++        self.hc_sinkhorn_iters = hc_sinkhorn_iters
++        self.hc_eps = hc_eps
++        self.intermediate_size = intermediate_size
++        self.moe_intermediate_size = moe_intermediate_size
++        self.moe_latent_size = moe_latent_size
++        self.n_routed_experts = n_routed_experts
++        self.n_shared_experts = n_shared_experts
++        self.num_experts_per_tok = num_experts_per_tok
++        self.first_k_dense_replace = first_k_dense_replace
++        self.routed_scaling_factor = routed_scaling_factor
++        self.norm_topk_prob = norm_topk_prob
++        self.hidden_act = hidden_act
++        self.activation_situ_beta = activation_situ_beta
++        self.activation_situ_linear_beta = activation_situ_linear_beta
++        self.multimax = multimax
++        self.num_nextn_predict_layers = num_nextn_predict_layers
++        if dspark := kwargs.get("dspark_draft"):
++            self.dspark_target_layer_ids = dspark["feature_layer_ids"]
++            self.dspark_markov_rank = dspark.get("markov_rank", 0)
++            self.enable_confidence_head = dspark.get("enable_confidence_head", False)
++            kwargs.setdefault("mask_token_id", dspark["mask_token_id"])
++        kwargs.setdefault("head_dtype", "float32")
++        saved_rope = rope_scaling or rope_parameters or {"rope_type": "default", "rope_theta": rope_theta}
++        super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
++        # Preserve HCA YaRN rope_scaling after Transformers v5 super().__init__
++        if rope_scaling is not None:
++            self.rope_parameters = dict(rope_scaling)
++            if "rope_theta" not in self.rope_parameters:
++                self.rope_parameters["rope_theta"] = compress_rope_theta
++        elif not getattr(self, "rope_parameters", None):
++            self.rope_parameters = dict(saved_rope)
++
++    def is_dsa_layer(self, layer_id: int) -> bool:
++        return layer_id < len(self.compress_ratios) and self.compress_ratios[layer_id] <= 0
++
++    @property
++    def mla_rope_parameters(self) -> dict[str, Any]:
++        return {"rope_type": "default", "rope_theta": self.rope_theta}
+diff --git a/vllm/transformers_utils/model_arch_config_convertor.py b/vllm/transformers_utils/model_arch_config_convertor.py
+index 147b657..51b13eb 100644
+--- a/vllm/transformers_utils/model_arch_config_convertor.py
++++ b/vllm/transformers_utils/model_arch_config_convertor.py
+@@ -321,6 +321,7 @@ class ModelArchConfigConvertorBase:
+             "deepseek_v32",
+             "deepseek_v4",
+             "deepseek_v41",
++            "ernie5_5_moe",
+             "dots3_note",
+             "deepseek_mtp",
+             "k3_dspark",

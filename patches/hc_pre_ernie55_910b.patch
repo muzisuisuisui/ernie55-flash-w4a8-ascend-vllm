@@ -1,0 +1,26 @@
+--- a/csrc/moe/hc_pre/op_kernel/hc_pre_m_k_split_core.h
++++ b/csrc/moe/hc_pre/op_kernel/hc_pre_m_k_split_core.h
+@@ -422,9 +422,9 @@
+         float coeff = 1.0f / static_cast<float>(tilingData->k);
+         Muls(rsqrtLocal, rsqrtLocal, coeff, curRowFactor);
+         PipeBarrier<PIPE_V>();
+-        Adds(rsqrtLocal, rsqrtLocal, tilingData->normEps, curRowFactor);
+-        PipeBarrier<PIPE_V>();
+         Sqrt(rsqrtLocal, rsqrtLocal, curRowFactor);
++        PipeBarrier<PIPE_V>();
++        Adds(rsqrtLocal, rsqrtLocal, tilingData->normEps, curRowFactor);
+         Duplicate(rowBrcbLocal0, static_cast<float>(1.0f), curRowFactor);
+         PipeBarrier<PIPE_V>();
+         Div(rsqrtLocal, rowBrcbLocal0, rsqrtLocal, curRowFactor);
+@@ -1237,9 +1237,9 @@
+                 float coeff = 1.0f / static_cast<float>(tilingData->k);
+                 Muls(rsqrtLocal, rsqrtLocal, coeff, curRowFactor);
+                 PipeBarrier<PIPE_V>();
+-                Adds(rsqrtLocal, rsqrtLocal, tilingData->normEps, curRowFactor);
+-                PipeBarrier<PIPE_V>();
+                 Sqrt(rsqrtLocal, rsqrtLocal, curRowFactor);
++                PipeBarrier<PIPE_V>();
++                Adds(rsqrtLocal, rsqrtLocal, tilingData->normEps, curRowFactor);
+                 Duplicate(rowBrcbLocal0, static_cast<float>(1.0f), curRowFactor);
+                 PipeBarrier<PIPE_V>();
+                 Div(rsqrtLocal, rowBrcbLocal0, rsqrtLocal, curRowFactor);

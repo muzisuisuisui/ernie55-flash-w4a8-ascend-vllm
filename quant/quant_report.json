@@ -1,0 +1,16 @@
+{
+  "total_shards": 40,
+  "total_size_gb": 151.58,
+  "total_tensors": 279128,
+  "w4_matrices": 69120,
+  "w4_mean_cos": 0.9900266858749092,
+  "w4_min_cos": 0.9787687063217163,
+  "w4_mean_rel_err": 0.1408246295054495,
+  "w4_max_rel_err": 0.20496810972690582,
+  "w8_matrices": 471,
+  "w8_mean_cos": 0.9999599477034972,
+  "w8_min_cos": 0.9991014003753662,
+  "w8_mean_rel_err": 0.00880443987648167,
+  "w8_max_rel_err": 0.04246341809630394,
+  "float_tensors": 1235
+}

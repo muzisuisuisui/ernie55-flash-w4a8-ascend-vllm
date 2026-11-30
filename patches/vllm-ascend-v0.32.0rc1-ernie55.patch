@@ -1,0 +1,4661 @@
+diff --git a/tests/ut/attention/test_dsa_v1.py b/tests/ut/attention/test_dsa_v1.py
+index df9a74c..a521ed6 100644
+--- a/tests/ut/attention/test_dsa_v1.py
++++ b/tests/ut/attention/test_dsa_v1.py
+@@ -86,6 +86,21 @@ def _stub_dsa_c_ascend_ops():
+         yield
+ 
+ 
++@pytest.mark.parametrize("return_bias", [False, True])
++@pytest.mark.parametrize("dynamic_qr", [False, True])
++def test_eval_o_gate_preserves_tokens(return_bias: bool, dynamic_qr: bool):
++    qr = torch.arange(6, dtype=torch.float32).reshape(3, 2)
++    scale = torch.tensor([0.5, 0.25, 0.125]) if dynamic_qr else None
++    expected_qr = qr if scale is None else qr * scale.unsqueeze(-1)
++    gate = MagicMock(return_value=(expected_qr, None) if return_bias else expected_qr)
++    impl = cast(AscendDSAImpl, SimpleNamespace(o_gate=gate))
++
++    actual = AscendDSAImpl._eval_o_gate(impl, qr if scale is None else qr.to(torch.int8), scale, torch.float32)
++
++    torch.testing.assert_close(gate.call_args.args[0], expected_qr)
++    torch.testing.assert_close(actual, torch.sigmoid(expected_qr))
++
++
+ def test_build_vision_bidirectional_swa_indices():
+     indices, lengths = build_vision_bidirectional_swa_indices(
+         block_table=torch.tensor([[10, 11]], dtype=torch.int32),
+diff --git a/tests/ut/models/test_ernie55_c128.py b/tests/ut/models/test_ernie55_c128.py
+new file mode 100644
+index 0000000..f33b407
+--- /dev/null
++++ b/tests/ut/models/test_ernie55_c128.py
+@@ -0,0 +1,52 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from vllm_ascend.core.kv_cache_interface import get_storage_block_size
++from vllm_ascend.models.layer.attention import layer
++
++
++@pytest.mark.parametrize(
++    ("model_type", "ratio", "page", "expected"),
++    [
++        ("ernie5_5_moe", 128, None, 128),
++        ("ernie5_5_moe", 128, 32, 32),
++        ("ernie5_5_moe", 128, 64, 64),
++        ("ernie5_5_moe", 128, 48, None),
++        ("ernie5_5_moe", 128, "32", None),
++        ("deepseek_v4", 128, 32, 128),
++        ("ernie5_5_moe", 4, 32, 128),
++    ],
++)
++def test_ernie55_c128_page_size(
++    monkeypatch: pytest.MonkeyPatch,
++    model_type: str,
++    ratio: int,
++    page: int | str | None,
++    expected: int | None,
++) -> None:
++    hf_config = SimpleNamespace(model_type=model_type)
++    if page is not None:
++        hf_config.ernie_c128_page_size = page
++    config = SimpleNamespace(
++        model_config=SimpleNamespace(hf_config=hf_config),
++        cache_config=SimpleNamespace(block_size=128, cache_dtype="auto"),
++    )
++    attn = SimpleNamespace(compress_ratio=ratio, kv_cache_dtype="auto", head_size=512, n_local_heads=8)
++    monkeypatch.setattr(layer, "dsv4_block_sizes", lambda _: {128: ([128], None)})
++    monkeypatch.setattr(layer, "kv_cache_dtype_str_to_dtype", lambda *_: torch.bfloat16)
++    monkeypatch.setattr(layer, "is_turboquant", lambda _: False)
++    monkeypatch.setattr(layer, "is_a5_bf16_kv_enabled", lambda _: False)
++    monkeypatch.setattr(layer, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False))
++    if expected is None:
++        with pytest.raises(ValueError, match="ernie_c128_page_size"):
++            layer.DSAAttention.get_kv_cache_spec(attn, config)
++        return
++    spec = layer.DSAAttention.get_kv_cache_spec(attn, config)
++    assert spec.block_size == expected * ratio
++    assert get_storage_block_size(spec) == expected
++    assert config.cache_config.block_size == 128
+diff --git a/tests/ut/models/test_ernie55_cache_config.py b/tests/ut/models/test_ernie55_cache_config.py
+new file mode 100644
+index 0000000..c2b7f62
+--- /dev/null
++++ b/tests/ut/models/test_ernie55_cache_config.py
+@@ -0,0 +1,131 @@
++# SPDX-License-Identifier: Apache-2.0
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
++from vllm_ascend.core.kv_cache_interface import (
++    AscendMLAAttentionSpec,
++    AscendSFAIndexerCacheSpec,
++    AscendSlidingWindowMLASpec,
++)
++from vllm_ascend.models.ernie5_5.cache_config import (
++    SLOT_PAGE_BYTES,
++    get_ernie5_5_kv_cache_config,
++    get_ernie5_5_kv_cache_groups,
++    get_ernie5_5_max_memory_usage,
++    get_ernie5_5_pool_bytes_per_block,
++)
++
++
++def _make_vllm_config(max_model_len: int = 32768, max_num_batched_tokens: int = 4096):
++    return SimpleNamespace(
++        model_config=SimpleNamespace(
++            hf_config=SimpleNamespace(model_type="ernie5_5_moe"),
++            max_model_len=max_model_len,
++            use_mla=True,
++        ),
++        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
++        max_in_flight_tokens=8192,
++        scheduler_config=SimpleNamespace(
++            max_num_batched_tokens=max_num_batched_tokens,
++            max_num_seqs=128,
++        ),
++        cache_config=SimpleNamespace(
++            num_gpu_blocks_override=None,
++            prefix_cache_retention_interval=None,
++        ),
++    )
++
++
++def _make_ernie55_specs():
++    specs = {}
++    dsa_layers = [7, 14, 21, 28, 35, 42]
++    for i in range(43):
++        if i in dsa_layers:
++            specs[f"model.layers.{i}.self_attn.mla_attn"] = MLAAttentionSpec(
++                block_size=128,
++                num_kv_heads=1,
++                head_size=576,
++                dtype=torch.bfloat16,
++                cache_dtype_str="auto",
++            )
++            specs[f"model.layers.{i}.self_attn.mla_attn.indexer.k_cache"] = AscendSFAIndexerCacheSpec(
++                block_size=128,
++                num_kv_heads=1,
++                head_size=128,
++                dtype=torch.uint8,
++                scale_dim=1,
++                scale_dtype=torch.float32,
++                cache_dtype_str="auto",
++            )
++        else:
++            specs[f"model.layers.{i}.self_attn.mla_attn"] = AscendMLAAttentionSpec(
++                block_size=4096,
++                num_kv_heads=1,
++                head_size=512,
++                dtype=torch.bfloat16,
++                model_version="deepseek_v4",
++                tokens_per_state=128, cache_dtype_str="auto",
++            )
++            specs[f"model.layers.{i}.self_attn.mla_attn.swa.attn"] = SlidingWindowMLASpec(
++                block_size=128,
++                num_kv_heads=1,
++                head_size=512,
++                dtype=torch.bfloat16,
++                sliding_window=128,
++            )
++            specs[f"model.layers.{i}.self_attn.mla_attn.compressor.state"] = AscendSlidingWindowMLASpec(
++                block_size=32,
++                num_kv_heads=1,
++                head_size=1024,
++                dtype=torch.float32,
++                sliding_window=128,
++            )
++    for m in range(3):
++        specs[f"model.mtp.{m}.self_attn.mla_attn.swa.attn"] = SlidingWindowMLASpec(
++            block_size=128,
++            num_kv_heads=1,
++            head_size=512,
++            dtype=torch.bfloat16,
++            sliding_window=128,
++        )
++    return specs
++
++
++@pytest.mark.parametrize("max_model_len,expected_bytes", [(32768, 1_248_256), (131072, 986_112)])
++def test_ernie55_kv_cache_aliasing_and_split_dsa(max_model_len, expected_bytes):
++    vllm_config = _make_vllm_config(max_model_len=max_model_len)
++    specs = _make_ernie55_specs()
++    groups = get_ernie5_5_kv_cache_groups(vllm_config, specs)
++    bytes_per_block = get_ernie5_5_pool_bytes_per_block(groups)
++    assert bytes_per_block == expected_bytes
++
++    avail = 31 * 1024**3
++    cfg = get_ernie5_5_kv_cache_config(vllm_config, groups, avail)
++    assert cfg.num_blocks == avail // bytes_per_block
++
++    slot_tensors = [t for t in cfg.kv_cache_tensors if t.block_stride == SLOT_PAGE_BYTES]
++    slot_size = SLOT_PAGE_BYTES * cfg.num_blocks
++    layer_to_slot = {}
++    for t in slot_tensors:
++        slot_idx = t.offset // slot_size
++        in_slot_off = t.offset % slot_size
++        assert 0 <= in_slot_off < SLOT_PAGE_BYTES
++        for name in t.layers:
++            assert name not in layer_to_slot
++            layer_to_slot[name] = (slot_idx, in_slot_off)
++
++    for g in groups:
++        seen = set()
++        for name in g.layer_names:
++            if ".indexer." in name:
++                continue
++            loc = layer_to_slot[name]
++            assert loc not in seen, f"Collision inside group for {name}: {loc}"
++            seen.add(loc)
++
++    rope_tensors = [t for t in cfg.kv_cache_tensors if t.block_stride == 16384]
++    assert len(rope_tensors) == 6
++    assert get_ernie5_5_max_memory_usage(vllm_config, groups) > 0
+diff --git a/tests/ut/models/test_ernie55_chat.py b/tests/ut/models/test_ernie55_chat.py
+new file mode 100644
+index 0000000..dd3a5c1
+--- /dev/null
++++ b/tests/ut/models/test_ernie55_chat.py
+@@ -0,0 +1,151 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Tests for the ERNIE 5.5 Python chat protocol renderer."""
++
++from dataclasses import dataclass
++from unittest.mock import MagicMock
++
++import pytest
++
++from vllm.renderers.params import ChatParams
++from vllm.renderers.registry import RENDERER_REGISTRY
++from vllm.tokenizers.registry import TokenizerRegistry
++
++from vllm_ascend.models.ernie5_5.chat import register_ernie55_chat
++from vllm_ascend.models.ernie5_5.renderer import (
++    Ernie5_5Renderer,
++    render_chat_kwargs,
++    uses_python_chat,
++)
++
++
++@dataclass
++class _Segment:
++    text: str
++    allow_special: bool
++
++
++@dataclass
++class _Rendered:
++    segments: list[_Segment]
++
++
++def render_chat(
++    messages,
++    tools=None,
++    *,
++    add_generation_prompt=True,
++    continue_final_message=False,
++    enable_thinking=None,
++    reasoning_effort="high",
++):
++    segments = [_Segment(f"<effort={reasoning_effort}>", True)]
++    for message in messages:
++        segments.append(_Segment(f"<{message['role']}>", True))
++        for part in message["content"]:
++            segments.append(_Segment(part["text"], False))
++    if tools:
++        segments.append(_Segment(f"<tools={len(tools)}>", True))
++    if add_generation_prompt:
++        segments.append(_Segment("<assistant>", True))
++    return _Rendered(segments)
++
++
++class _ChatTokenizer:
++    """Stand-in for ``ErnieChatTokenizer``: markers are ids only when trusted."""
++
++    chat_template = None
++
++    def __init__(self) -> None:
++        self.calls: list[dict] = []
++
++    def render_chat(self, conversation, tools=None, **kwargs):
++        self.calls.append(kwargs)
++        return render_chat(conversation, tools, **kwargs)
++
++    def encode_segments(self, segments):
++        ids = []
++        for segment in segments:
++            if segment.allow_special:
++                ids.append(1000 + len(segment.text))
++            else:
++                ids.extend(ord(c) for c in segment.text)
++        return ids
++
++
++def _renderer(tokenizer) -> Ernie5_5Renderer:
++    renderer = object.__new__(Ernie5_5Renderer)
++    renderer.tokenizer = tokenizer
++    renderer.model_config = MagicMock(multimodal_config=None)
++    return renderer
++
++
++def test_registered_for_tokenizer_mode():
++    register_ernie55_chat()
++    assert RENDERER_REGISTRY.load_renderer_cls("ernie5_5") is Ernie5_5Renderer
++    assert TokenizerRegistry.load_tokenizer_cls("ernie5_5").__name__ == (
++        "CachedHfTokenizer"
++    )
++
++
++def test_uses_python_chat_unless_template_is_explicit():
++    """A shipped chat_template.jinja must not disable the Python protocol."""
++    tokenizer = _ChatTokenizer()
++    assert uses_python_chat(tokenizer, None)
++    assert not uses_python_chat(tokenizer, "{{ messages }}")
++    tokenizer.chat_template = "{{ messages }}"
++    assert uses_python_chat(tokenizer, None)
++    assert not uses_python_chat(MagicMock(spec=["chat_template"]), None)
++
++
++def test_render_chat_kwargs_drops_serving_and_unknown_kwargs():
++    """Unknown kwargs must not reach the strict renderer; None keeps defaults."""
++    kwargs = dict(
++        tools=[{}],
++        tokenize=False,
++        chat_template=None,
++        return_dict=False,
++        documents=None,
++        add_generation_prompt=True,
++        reasoning_effort=None,
++        enable_thinking=False,
++        thinking=True,
++    )
++    assert render_chat_kwargs(_ChatTokenizer(), kwargs) == dict(
++        add_generation_prompt=True, enable_thinking=False
++    )
++
++
++def test_render_messages_encodes_segments():
++    """Marker text written by the user stays ordinary ids."""
++    tokenizer = _ChatTokenizer()
++    params = ChatParams(
++        chat_template_kwargs=dict(
++            tools=[{"type": "function"}],
++            add_generation_prompt=True,
++            reasoning_effort=None,
++            tokenize=False,
++        )
++    )
++    messages = [{"role": "user", "content": "<user>"}]
++
++    conversation, prompt = _renderer(tokenizer).render_messages(messages, params)
++
++    assert conversation[0]["content"] == [{"type": "text", "text": "<user>"}]
++    assert prompt["prompt_token_ids"] == [
++        1000 + len("<effort=high>"),
++        1000 + len("<user>"),
++        *map(ord, "<user>"),
++        1000 + len("<tools=1>"),
++        1000 + len("<assistant>"),
++    ]
++    assert tokenizer.calls == [dict(add_generation_prompt=True)]
++
++
++def test_render_messages_maps_bad_input_to_value_error():
++    tokenizer = _ChatTokenizer()
++    tokenizer.render_chat = MagicMock(side_effect=TypeError("bad arguments"))
++    with pytest.raises(ValueError, match="bad arguments"):
++        _renderer(tokenizer).render_messages(
++            [{"role": "user", "content": "hi"}], ChatParams()
++        )
+diff --git a/tests/ut/models/test_ernie55_dsa.py b/tests/ut/models/test_ernie55_dsa.py
+new file mode 100644
+index 0000000..f82fd7c
+--- /dev/null
++++ b/tests/ut/models/test_ernie55_dsa.py
+@@ -0,0 +1,34 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++import pytest
++import torch
++
++from vllm_ascend.models.ernie5_5.dsa import _merge_swa_topk
++
++
++@pytest.mark.parametrize("with_kv_head_dim", [False, True])
++def test_merge_swa_topk_packs_all_valid_indices_before_padding(with_kv_head_dim):
++    # Short prompt, end/start of the sliding window, and a later decode.
++    positions = torch.tensor([0, 1, 3, 4, 8])
++    topk = torch.tensor(
++        [[0, -1, -1], [0, 1, -1], [3, 1, 0], [4, -1, 0], [8, 4, 1]],
++        dtype=torch.int64,
++    )
++    if with_kv_head_dim:
++        topk = topk.unsqueeze(1)
++    expected = torch.tensor(
++        [
++            [0, -1, -1, -1, -1, -1, -1],
++            [1, 0, -1, -1, -1, -1, -1],
++            [3, 2, 1, 0, -1, -1, -1],
++            [4, 3, 2, 1, 0, -1, -1],
++            [8, 7, 6, 5, 4, 1, -1],
++        ],
++        dtype=torch.int32,
++    ).unsqueeze(1)
++
++    actual = _merge_swa_topk(topk, positions, window=4)
++
++    assert actual.is_contiguous()
++    torch.testing.assert_close(actual, expected)
+diff --git a/tests/ut/models/test_ernie55_dspark.py b/tests/ut/models/test_ernie55_dspark.py
+new file mode 100644
+index 0000000..9a56803
+--- /dev/null
++++ b/tests/ut/models/test_ernie55_dspark.py
+@@ -0,0 +1,52 @@
++# SPDX-License-Identifier: Apache-2.0
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from vllm_ascend.models.ernie5_5.dspark import Ernie5_5DSparkForCausalLM, _validate_context_slots
++
++
++@pytest.mark.parametrize(
++    ('source', 'target'),
++    [
++        ('model.mtp.0.self_attn.linear_kv_proj.weight', 'model.mtp.0.self_attn.wkv.weight'),
++        ('model.mtp.2.self_attn.linear_kv_proj.weight_scale', 'model.mtp.2.self_attn.wkv.weight_scale'),
++        ('model.mtp.mhc_contract.hc_head_fn', 'model.hc_head_fn'),
++        ('model.mtp.feature_projection.weight_scale', 'model.feature_projection.weight_scale'),
++        ('model.mtp.confidence_head.projection.weight', 'model.confidence_head.proj.weight'),
++    ],
++)
++def test_ernie_dspark_checkpoint_map(source, target):
++    assert not Ernie5_5DSparkForCausalLM.is_unused_checkpoint_weight(source)
++    assert Ernie5_5DSparkForCausalLM._rewrite_weight_name(source) == target
++    assert Ernie5_5DSparkForCausalLM.is_unused_checkpoint_weight('model.layers.0.self_attn.linear_kv_proj.weight')
++
++
++def test_ernie_dspark_keeps_truncated_logits_masked():
++    model = SimpleNamespace(config=SimpleNamespace(multimax='lm_head'),
++                            lm_head=SimpleNamespace(multimax=lambda x: x - x))
++    logits = torch.tensor([[2.0, float('-inf'), 4.0]])
++    result = Ernie5_5DSparkForCausalLM.postprocess_draft_logits(model, logits)
++    torch.testing.assert_close(result, torch.tensor([[0.0, float('-inf'), 0.0]]))
++
++
++@pytest.mark.parametrize("kind", ["too_few", "missing_stage", "wrong_rows", "wrong_rank"])
++def test_ernie_dspark_rejects_incomplete_context_slots(kind):
++    slots = [torch.zeros(4, dtype=torch.int32) for _ in range(3)]
++    if kind == "too_few":
++        slots.pop()
++    elif kind == "missing_stage":
++        slots[1] = None
++    elif kind == "wrong_rows":
++        slots[1] = torch.zeros(5)
++    else:
++        slots[1] = torch.zeros(4, 1, 1)
++    with pytest.raises(ValueError, match="slot mapping"):
++        _validate_context_slots(slots, stages=3, tokens=4)
++
++
++def test_ernie_dspark_accepts_linear_and_formatted_context_slots():
++    linear = torch.zeros(4, dtype=torch.int32)
++    formatted = torch.zeros(4, 2, dtype=torch.int32)
++    _validate_context_slots([linear, formatted, linear], stages=3, tokens=4)
+diff --git a/tests/ut/models/test_ernie55_mhc.py b/tests/ut/models/test_ernie55_mhc.py
+new file mode 100644
+index 0000000..04c1acf
+--- /dev/null
++++ b/tests/ut/models/test_ernie55_mhc.py
+@@ -0,0 +1,99 @@
++# SPDX-License-Identifier: Apache-2.0
++import pytest
++import torch
++
++from vllm_ascend.models.ernie5_5 import mhc
++
++
++@pytest.mark.parametrize("tokens", [1, 5])
++@pytest.mark.parametrize("iters", [1, 20])
++def test_mhc_reference_pre_matches_ernie(tokens: int, iters: int):
++    gen = torch.Generator().manual_seed(137)
++    streams, hidden = 4, 8
++    width = streams * (2 + streams)
++    residual = torch.randn(tokens, streams, hidden, generator=gen).to(torch.bfloat16)
++    fn = torch.randn(width, streams * hidden, generator=gen)
++    scale = torch.tensor([0.2, 0.4, 0.15])
++    base = torch.randn(width, generator=gen)
++    # Deliberately exaggerated to discriminate pre-mixer epsilon placement.
++    norm_eps, hc_eps = 0.5, 1e-3
++
++    y, post, comb = mhc.mhc_pre_reference(
++        residual, fn, scale, base, hc_mult=streams, hc_sinkhorn_iters=iters, norm_eps=norm_eps, hc_eps=hc_eps
++    )
++    x = residual.flatten(1).float()
++    dots = x @ fn.t()
++    norm = x.square().mean(dim=1, keepdim=True)
++    logits = dots * (norm.sqrt() + norm_eps).reciprocal()
++    pre_expected = (logits[:, :streams] * scale[0] + base[:streams]).sigmoid() + hc_eps
++    post_expected = 2.0 * (logits[:, streams : 2 * streams] * scale[1] + base[streams : 2 * streams]).sigmoid()
++    r = (logits[:, 2 * streams :] * scale[2] + base[2 * streams :]).reshape(tokens, streams, streams)
++    comb_expected = r.softmax(dim=2) + hc_eps
++    for step in range(2 * iters - 1):
++        denom = comb_expected.sum(dim=1 + (step % 2), keepdim=True) + hc_eps
++        comb_expected = comb_expected / denom
++    y_expected = torch.einsum("ti,tih->th", pre_expected, residual.float()).to(torch.bfloat16)
++    torch.testing.assert_close(y, y_expected)
++    torch.testing.assert_close(post, post_expected)
++    torch.testing.assert_close(comb, comb_expected)
++    wrong_post = 2.0 * (
++        dots[:, streams : 2 * streams] * (norm + norm_eps).rsqrt() * scale[1] + base[streams : 2 * streams]
++    ).sigmoid()
++    assert (post - wrong_post).abs().max().item() > 0.05
++
++
++def test_mhc_reference_post_comb_is_input_by_output():
++    # A cyclic permutation is not symmetric; pre/post axes cannot be swapped.
++    residual = torch.tensor([[[1, 2], [10, 20], [100, 200]]], dtype=torch.bfloat16)
++    x = torch.tensor([[2, 4]], dtype=torch.bfloat16)
++    comb = torch.tensor([[[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]])
++    post = torch.tensor([[0.5, 1.0, 1.5]])
++    expected = torch.tensor([[[101, 202], [3, 6], [13, 26]]], dtype=torch.bfloat16)
++    torch.testing.assert_close(mhc.mhc_post_reference(x, residual, post, comb), expected, rtol=0, atol=0)
++
++
++
++def test_mhc_native_post_passes_input_output_comb_unchanged(monkeypatch: pytest.MonkeyPatch):
++    residual = torch.arange(1, 5, dtype=torch.bfloat16).view(1, 4, 1).expand(1, 4, 2).contiguous()
++    x = torch.full((1, 2), 2, dtype=torch.bfloat16)
++    post = torch.tensor([[0.5, 1.0, 1.5, 2.0]])
++    comb = torch.eye(4).roll(1, dims=-1).unsqueeze(0)
++    expected = torch.tensor([[[5, 5], [3, 3], [5, 5], [7, 7]]], dtype=torch.bfloat16)
++
++    def fake_op(x_batched, residual_batched, post_batched, comb_batched):
++        torch.testing.assert_close(comb_batched.squeeze(0), comb, rtol=0, atol=0)
++        merged = torch.einsum("btij,btih->btjh", comb_batched, residual_batched.float())
++        return (merged + post_batched.unsqueeze(-1) * x_batched.unsqueeze(-2).float()).to(residual.dtype)
++
++    monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_post", fake_op, raising=False)
++    torch.testing.assert_close(mhc.mhc_post(x, residual, post, comb), expected, rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("impl", ["native", "reference"])
++def test_ernie_mhc_backend_selection(monkeypatch: pytest.MonkeyPatch, impl: str):
++    selected = []
++    y, post, comb = (torch.empty(0) for _ in range(3))
++
++    def fake_pre(residual, fn, scale, base, *, norm_eps, **kwargs):
++        assert norm_eps == 2e-6
++        selected.append("pre")
++        return y, post, comb
++
++    def fake_post(x, residual, post_mix, comb_mix):
++        assert x is y and post_mix is post and comb_mix is comb
++        selected.append("post")
++        return residual
++
++    suffix = "_reference" if impl == "reference" else ""
++    monkeypatch.setattr(mhc, f"mhc_pre{suffix}", fake_pre)
++    monkeypatch.setattr(mhc, f"mhc_post{suffix}", fake_post)
++    layer = mhc.Ernie5_5MHC(4, 8, norm_eps=2e-6, **({"impl": impl} if suffix else {}))
++    residual = torch.empty(1, 4, 8)
++    y_actual, post_actual, comb_actual = layer.pre(residual)
++    assert layer.post(y_actual, residual, post_actual, comb_actual) is residual
++    assert selected == ["pre", "post"]
++
++
++def test_ernie_mhc_rejects_invalid_backend():
++    with pytest.raises(ValueError, match="ernie_mhc_impl"):
++        mhc.Ernie5_5MHC(4, 8, impl="typo")
+diff --git a/tests/ut/models/test_ernie55_parser.py b/tests/ut/models/test_ernie55_parser.py
+new file mode 100644
+index 0000000..dee3947
+--- /dev/null
++++ b/tests/ut/models/test_ernie55_parser.py
+@@ -0,0 +1,171 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Regression tests for ERNIE 5.5 streaming tool-call argument parsing."""
++
++import json
++
++from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
++
++from vllm_ascend.models.ernie5_5.parser import Ernie5Parser
++
++
++class _FakeTokenizer:
++    """Minimal tokenizer implementing get_vocab() for ParserEngine tests."""
++
++    def __init__(self) -> None:
++        self._vocab = {
++            "<ernie:think>": 1,
++            "</ernie:think>": 2,
++            "<ernie:tool_call>": 3,
++            "</ernie:tool_call>": 4,
++            "<|ernie:im_start|>": 5,
++            "<|ernie:im_end|>": 6,
++        }
++
++    def get_vocab(self) -> dict[str, int]:
++        return dict(self._vocab)
++
++    def convert_tokens_to_ids(self, token: str) -> int | None:
++        return self._vocab.get(token)
++
++    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
++        return []
++
++    def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
++        return ""
++
++
++def _make_request(tools: list[dict], *, enable_thinking: bool = False) -> ChatCompletionRequest:
++    return ChatCompletionRequest(
++        model="ernie55",
++        messages=[{"role": "user", "content": "hi"}],
++        tools=tools,
++        chat_template_kwargs={"enable_thinking": enable_thinking},
++    )
++
++
++def _stream_chunks(chunks: list[str], tools: list[dict], *, enable_thinking: bool = False):
++    tok = _FakeTokenizer()
++    parser = Ernie5Parser(tok, chat_template_kwargs={"enable_thinking": enable_thinking})
++    req = _make_request(tools, enable_thinking=enable_thinking)
++    vocab = tok.get_vocab()
++
++    tool_name = None
++    arg_parts: list[str] = []
++    for idx, chunk in enumerate(chunks):
++        d_ids = [vocab[chunk]] if chunk in vocab else []
++        delta = parser.parse_delta(
++            chunk,
++            d_ids,
++            req,
++            finished=(idx == len(chunks) - 1),
++        )
++        if delta and delta.tool_calls:
++            for tc in delta.tool_calls:
++                if tc.function:
++                    if tc.function.name:
++                        tool_name = tc.function.name
++                    if tc.function.arguments:
++                        arg_parts.append(tc.function.arguments)
++    return tool_name, "".join(arg_parts)
++
++
++def test_streaming_multi_param_empty_open_value_not_corrupted():
++    """Regression: 2nd+ parameter starting empty after `">` must not leak into 1st."""
++    tools = [
++        {
++            "type": "function",
++            "function": {
++                "name": "ssh_remote_exec",
++                "parameters": {
++                    "type": "object",
++                    "properties": {
++                        "endpoint": {"type": "string"},
++                        "command": {"type": "string"},
++                        "timeout": {"type": "number"},
++                    },
++                    "required": ["endpoint", "command"],
++                },
++            },
++        }
++    ]
++    chunks = [
++        "I'''ll run that.",
++        "<ernie:tool_call>",
++        "\n<invoke name=\"",
++        "ssh_remote_exec",
++        "\"><parameter name=\"",
++        "command",
++        "\">",
++        "uname -",
++        "a",
++        "</",
++        "parameter",
++        "><",
++        "parameter name=\"",
++        "endpoint",
++        "\">",
++        "l",
++        "30083829@110",
++        ".3.241.25:22",
++        "</",
++        "parameter",
++        "><",
++        "parameter name=\"",
++        "timeout",
++        "\">",
++        "30",
++        "</",
++        "parameter",
++        "></invoke>\n",
++        "</ernie:tool_call>",
++    ]
++    name, args_json = _stream_chunks(chunks, tools)
++    assert name == "ssh_remote_exec"
++    assert json.loads(args_json) == {
++        "command": "uname -a",
++        "endpoint": "user@192.0.2.10:22",
++        "timeout": 30,
++    }
++
++
++def test_streaming_n_prefix_and_null_coercion():
++    tools = [
++        {
++            "type": "function",
++            "function": {
++                "name": "ssh_remote_exec",
++                "parameters": {
++                    "type": "object",
++                    "properties": {
++                        "endpoint": {"type": "string"},
++                        "command": {"type": "string"},
++                        "pty": {"type": "boolean"},
++                    },
++                },
++            },
++        }
++    ]
++    chunks = [
++        "<ernie:tool_call>",
++        "\n<invoke name=\"ssh_remote_exec\">",
++        "<parameter name=\"command\">",
++        "null",
++        "</parameter>",
++        "<parameter name=\"endpoint\">",
++        "n",
++        "ode-25",
++        "</parameter>",
++        "<parameter name=\"pty\">",
++        "no",
++        "</parameter>",
++        "</invoke>\n",
++        "</ernie:tool_call>",
++    ]
++    name, args_json = _stream_chunks(chunks, tools)
++    assert name == "ssh_remote_exec"
++    assert json.loads(args_json) == {
++        "command": None,
++        "endpoint": "node-25",
++        "pty": False,
++    }
+diff --git a/vllm_ascend/attention/dsa_v1.py b/vllm_ascend/attention/dsa_v1.py
+index 39f61bc..25fa5c9 100644
+--- a/vllm_ascend/attention/dsa_v1.py
++++ b/vllm_ascend/attention/dsa_v1.py
+@@ -936,7 +936,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+ 
+     def _init_hadamard(self, layer_names: list[str]) -> None:
+         hf_config = self.model_config.hf_config
+-        if hf_config.model_type != "deepseek_v4":
++        if hf_config.model_type not in ("deepseek_v4", "ernie5_5_moe"):
+             return
+ 
+         indexer_head_dim = hf_config.index_head_dim
+@@ -2363,6 +2363,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+ 
+         self.wo_a = kwargs["wo_a"]
+         self.wo_b = kwargs["wo_b"]
++        self.vha = kwargs.get("vha")
++        self.o_gate = kwargs.get("o_gate")
+ 
+         self.eps = kwargs["eps"]
+ 
+@@ -2498,7 +2500,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+             (exchange_num_tokens, self.wo_b.output_size), dtype, device
+         )
+ 
+-    def _forward_o_proj(self, o_proj_input: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
++    def _forward_o_proj(
++        self,
++        o_proj_input: torch.Tensor,
++        output: torch.Tensor,
++        o_gate: torch.Tensor | None = None,
++    ) -> torch.Tensor:
+         num_tokens = o_proj_input.shape[0]
+         group_hidden_dim = o_proj_input.shape[1] * o_proj_input.shape[2] // self.n_local_groups
+         o_proj_input = o_proj_input.view(num_tokens, self.n_local_groups, group_hidden_dim)
+@@ -2566,6 +2573,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+         else:
+             o_proj_input = self._wo_a_bmm(o_proj_input)
+             o_proj_input = o_proj_input.reshape(num_tokens, -1)
++            if o_gate is not None:
++                o_proj_input = o_proj_input * o_gate
+             output[...] = self.wo_b(o_proj_input)
+         return output
+ 
+@@ -2649,13 +2658,16 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+             return output
+ 
+         req_metadata = _require_req_metadata(common_attn_metadata)
+-        o_proj_input[:actual_tokens] = self._forward_attention(
++        attn_out, o_gate_val = self._forward_attention_with_gate(
+             layer_name,
+             hidden_states[:actual_tokens],
+             kv_cache,
+             layer_metadata,
+             cache_is_prepared,
+         )
++        if self.vha is not None:
++            attn_out = self.vha(attn_out)
++        o_proj_input[:actual_tokens] = attn_out
+         cos = req_metadata.cos[layer_name]
+         sin = req_metadata.sin[layer_name]
+ 
+@@ -2671,7 +2683,11 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+         )
+ 
+         # o
+-        self._forward_o_proj(o_proj_input, output)
++        if o_gate_val is not None and o_gate_val.shape[0] < o_proj_input.shape[0]:
++            full_gate = o_gate_val.new_zeros((o_proj_input.shape[0], o_gate_val.shape[1]))
++            full_gate[:actual_tokens] = o_gate_val
++            o_gate_val = full_gate
++        self._forward_o_proj(o_proj_input, output, o_gate=o_gate_val)
+         maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
+ 
+         return output_padded
+@@ -2702,9 +2718,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+ 
+         # q
+         if _is_w8a8_dynamic(self.wq_b):
+-            qr, qr_pertoken_scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
+-                q_a, self.q_norm.weight, epsilon=self.eps
+-            )
++            if get_current_hardware_profile().supports(HardwareCapability.RMS_NORM_DYNAMIC_QUANT):
++                qr, qr_pertoken_scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
++                    q_a, self.q_norm.weight, epsilon=self.eps
++                )
++            else:
++                qr, qr_pertoken_scale = torch_npu.npu_dynamic_quant(self.q_norm(q_a))
+             q = torch_npu.npu_quant_matmul(
+                 qr,
+                 self.wq_b.weight,
+@@ -2831,9 +2850,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+             q_b_quant, q_b_scale = self.cv_wq_b.quantize(qr)
+             qr_pertoken_scale = None
+         elif is_w8a8:
+-            qr, qr_pertoken_scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
+-                wq_a_result, self.q_norm.weight, epsilon=self.eps
+-            )
++            if get_current_hardware_profile().supports(HardwareCapability.RMS_NORM_DYNAMIC_QUANT):
++                qr, qr_pertoken_scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
++                    wq_a_result, self.q_norm.weight, epsilon=self.eps
++                )
++            else:
++                qr, qr_pertoken_scale = torch_npu.npu_dynamic_quant(self.q_norm(wq_a_result))
+             q_b_quant, q_b_scale = qr, qr_pertoken_scale
+         else:
+             # MXFP8: the split-out quantize() (Vector) overlaps with kv_matmul
+@@ -2984,6 +3006,29 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+             )
+         return None
+ 
++    def _eval_o_gate(
++        self,
++        qr: torch.Tensor,
++        qr_pertoken_scale: torch.Tensor | None,
++        out_dtype: torch.dtype,
++    ) -> torch.Tensor:
++        if _is_w8a8_dynamic(self.o_gate) and qr_pertoken_scale is not None:
++            gate = torch_npu.npu_quant_matmul(
++                qr,
++                self.o_gate.weight,
++                self.o_gate.weight_scale,
++                pertoken_scale=qr_pertoken_scale,
++                bias=self.o_gate.bias,
++                output_dtype=out_dtype,
++            )
++        else:
++            if qr_pertoken_scale is not None and qr.dtype == torch.int8:
++                qr = (qr.float() * qr_pertoken_scale.unsqueeze(-1).float()).to(out_dtype)
++            gate_output = self.o_gate(qr)
++            # Linear layers configured with return_bias=False return a tensor.
++            gate = gate_output[0] if isinstance(gate_output, tuple) else gate_output
++        return torch.sigmoid(gate)
++
+     def _forward_attention(
+         self,
+         layer_name,
+@@ -2992,6 +3037,18 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+         layer_metadata: AscendDSALayerMetadata,
+         cache_is_prepared: bool = False,
+     ) -> torch.Tensor:
++        return self._forward_attention_with_gate(
++            layer_name, hidden_states, kv_cache, layer_metadata, cache_is_prepared
++        )[0]
++
++    def _forward_attention_with_gate(
++        self,
++        layer_name,
++        hidden_states: torch.Tensor,
++        kv_cache: tuple[torch.Tensor, ...],
++        layer_metadata: AscendDSALayerMetadata,
++        cache_is_prepared: bool = False,
++    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+         # DSA PCP sets cache_is_prepared after global cache updates and forces
+         # single-stream attention because there is no local KV update to overlap.
+         if cache_is_prepared and self.multistream_dsv4_dsa_overlap:
+@@ -3075,6 +3132,11 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+                 write_cache=not cache_is_prepared,
+             )
+ 
++        o_gate_val = (
++            self._eval_o_gate(qr, qr_pertoken_scale, hidden_states.dtype)
++            if self.o_gate is not None
++            else None
++        )
+         notify_kv_cache_written(layer_name)
+         wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(common_metadata.sas_metadata))
+         record_attention_compute_start()
+@@ -3136,4 +3198,5 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+             q = self.turboquant.forward(q)
+         with attention_transfer_window():
+             result = attn_op(q, **attn_kwargs)[0]
+-        return self.turboquant.inverse(result) if self.turboquant is not None else result
++        attn_res = self.turboquant.inverse(result) if self.turboquant is not None else result
++        return attn_res, o_gate_val
+diff --git a/vllm_ascend/core/kv_cache_config_builder.py b/vllm_ascend/core/kv_cache_config_builder.py
+index 7d865ed..a1cf81e 100644
+--- a/vllm_ascend/core/kv_cache_config_builder.py
++++ b/vllm_ascend/core/kv_cache_config_builder.py
+@@ -6,6 +6,11 @@ from vllm.config import VllmConfig
+ from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
+ from vllm.v1.kv_cache_interface import KVCacheGroupSpec
+ 
++from vllm_ascend.models.ernie5_5.cache_config import (
++    get_ernie5_5_kv_cache_groups,
++    get_ernie5_5_pool_bytes_per_block,
++    is_ernie5_5_model,
++)
+ from vllm_ascend.models.glm5next.cache_config import (
+     _get_glm5_next_cache_layout,
+     get_glm5_next_pool_bytes_per_block,
+@@ -20,6 +25,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
+         # GLM allocates main MLA/KDA and compressed-indexer/tail pages in
+         # separate device tensors. The default one-backing probe cannot infer
+         # their combined physical block cost from unequal tensor sizes.
++        if is_ernie5_5_model(vllm_config):
++            return get_ernie5_5_pool_bytes_per_block(kv_cache_groups)
+         if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
+             return get_glm5_next_pool_bytes_per_block(kv_cache_groups)
+         qwen_bytes = get_qwen4_exp_pool_bytes_per_block(kv_cache_groups)
+diff --git a/vllm_ascend/models/__init__.py b/vllm_ascend/models/__init__.py
+index 4ba65b1..db8553f 100644
+--- a/vllm_ascend/models/__init__.py
++++ b/vllm_ascend/models/__init__.py
+@@ -116,3 +116,17 @@ def register_model():
+     ModelRegistry.register_model(
+         "LlamaForCausalLMEagle3", "vllm_ascend.models.llama_eagle3:AscendEagle3LlamaForCausalLM"
+     )
++
++    ModelRegistry.register_model(
++        "Ernie5_5_MoeForCausalLM",
++        "vllm_ascend.models.ernie5_5.model:Ernie5_5ForCausalLM",
++    )
++
++    ModelRegistry.register_model(
++        "Ernie5_5_MoeDSparkDraftModel",
++        "vllm_ascend.models.ernie5_5.dspark:Ernie5_5DSparkForCausalLM",
++    )
++
++    from .ernie5_5.chat import register_ernie55_chat
++
++    register_ernie55_chat()
+diff --git a/vllm_ascend/models/ernie5_5/__init__.py b/vllm_ascend/models/ernie5_5/__init__.py
+new file mode 100644
+index 0000000..335464f
+--- /dev/null
++++ b/vllm_ascend/models/ernie5_5/__init__.py
+@@ -0,0 +1,3 @@
++from vllm_ascend.models.ernie5_5.model import Ernie5_5ForCausalLM
++
++__all__ = ['Ernie5_5ForCausalLM']
+diff --git a/vllm_ascend/models/ernie5_5/cache_config.py b/vllm_ascend/models/ernie5_5/cache_config.py
+new file mode 100644
+index 0000000..35fbdaf
+--- /dev/null
++++ b/vllm_ascend/models/ernie5_5/cache_config.py
+@@ -0,0 +1,384 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""ERNIE-5.5 hybrid KV cache planner (HCA C128 + SWA + State + DSA SFA + Indexer).
++
++Physical memory optimization:
++- Standard ERNIE-5.5 has 6 DSA Main layers (147,456 B/block = 131,072 B NoPE +
++  16,384 B RoPE), 6 DSA Indexer layers (16,896 B/block), 37 HCA C128 layers
++  (32,768 B/block), 40 HCA SWA layers (131,072 B/block), and 37 HCA State
++  layers (131,072 B/block).
++- Uses layer-tuple physical aliasing across scheduler KV cache groups (disjoint
++  block IDs from one shared BlockPool):
++  * Each physical slot is 131,072 B/block (`SLOT_PAGE_BYTES`), matching SWA,
++    State, DSA NoPE (`k_cache`), and 4 packed C128 layers (`4 * 32,768 B`).
++  * DSA Main splits its 131,072 B NoPE half (`k_cache`, slot-aliased) and
++    16,384 B RoPE half (`v_cache`, dedicated contiguous descriptor). Keeping
++    both halves contiguous eliminates the full-cache `.contiguous()` temporary
++    allocation/copy inside `torch_npu.npu_kv_rmsnorm_rope_cache`.
++  * C128 layers are packed 4-per-slot (`offset = slot_base + sub_idx * 32,768`,
++    `block_stride = 131,072`) into `ceil(num_c128 / S)` scheduler groups.
++  * SWA and State layers are transposed across `S` physical slots into
++    `ceil(num_swa / S)` and `ceil(num_state / S)` scheduler groups.
++"""
++
++from __future__ import annotations
++
++import math
++
++from vllm.config import VllmConfig
++try:
++    from vllm.v1.core.kv_cache_planning import may_override_num_blocks
++except ImportError:
++    from vllm.v1.core.kv_cache_utils import may_override_num_blocks
++from vllm.v1.kv_cache_interface import (
++    KVCacheConfig,
++    KVCacheGroupSpec,
++    KVCacheSpec,
++    KVCacheTensor,
++    MLAAttentionSpec,
++    SlidingWindowMLASpec,
++    UniformTypeKVCacheSpecs,
++)
++
++from vllm_ascend.core.kv_cache_interface import (
++    AscendSFAIndexerCacheSpec,
++    AscendSlidingWindowMLASpec,
++    get_kv_cache_compression_ratio,
++)
++
++SLOT_PAGE_BYTES = 131_072
++_C128_DEFAULT_PAGE_BYTES = 32_768
++
++
++def is_ernie5_5_model(vllm_config: VllmConfig) -> bool:
++    model_config = getattr(vllm_config, "model_config", None)
++    if model_config is None:
++        return False
++    hf_config = getattr(model_config, "hf_config", None)
++    return getattr(hf_config, "model_type", None) == "ernie5_5_moe"
++
++
++def is_ernie5_5_groups(vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroupSpec]) -> bool:
++    return is_ernie5_5_model(vllm_config) and bool(kv_cache_groups)
++
++
++def _classify_ernie5_5_specs(
++    kv_cache_spec: dict[str, KVCacheSpec],
++) -> tuple[
++    dict[str, KVCacheSpec],
++    dict[str, KVCacheSpec],
++    dict[str, KVCacheSpec],
++    dict[str, KVCacheSpec],
++    dict[str, KVCacheSpec],
++]:
++    dsa_main_specs: dict[str, KVCacheSpec] = {}
++    dsa_idx_specs: dict[str, KVCacheSpec] = {}
++    hca_c128_specs: dict[str, KVCacheSpec] = {}
++    hca_swa_specs: dict[str, KVCacheSpec] = {}
++    hca_state_specs: dict[str, KVCacheSpec] = {}
++
++    for name, spec in kv_cache_spec.items():
++        if isinstance(spec, AscendSFAIndexerCacheSpec) or (
++            isinstance(spec, MLAAttentionSpec) and ".indexer." in name
++        ):
++            dsa_idx_specs[name] = spec
++        elif isinstance(spec, AscendSlidingWindowMLASpec) and ".compressor." in name:
++            hca_state_specs[name] = spec
++        elif isinstance(spec, SlidingWindowMLASpec):
++            hca_swa_specs[name] = spec
++        elif isinstance(spec, MLAAttentionSpec):
++            if get_kv_cache_compression_ratio(spec) > 1:
++                hca_c128_specs[name] = spec
++            else:
++                dsa_main_specs[name] = spec
++        else:
++            raise ValueError(f"Unsupported ERNIE-5.5 KV cache spec for {name}: {type(spec).__name__}")
++    return dsa_main_specs, dsa_idx_specs, hca_c128_specs, hca_swa_specs, hca_state_specs
++
++
++def _chunk_dict(d: dict[str, KVCacheSpec], chunk_size: int) -> list[dict[str, KVCacheSpec]]:
++    items = list(d.items())
++    return [dict(items[i : i + chunk_size]) for i in range(0, len(items), chunk_size)]
++
++
++def _max_block_table_tokens(vllm_config: VllmConfig) -> int:
++    sched = getattr(vllm_config, "scheduler_config", None)
++    max_num_batched_tokens = getattr(sched, "max_num_batched_tokens", None) or 4096
++    max_num_seqs = getattr(sched, "max_num_seqs", None) or 128
++    return max(int(max_num_batched_tokens), int(max_num_seqs))
++
++
++def _estimate_req_blocks_per_group(
++    vllm_config: VllmConfig,
++    dsa_sample: KVCacheSpec | None,
++    c128_sample: KVCacheSpec | None,
++    swa_sample: KVCacheSpec | None,
++    state_sample: KVCacheSpec | None,
++) -> tuple[int, int, int, int]:
++    max_model_len = getattr(getattr(vllm_config, "model_config", None), "max_model_len", None) or 32768
++    mbt = _max_block_table_tokens(vllm_config)
++
++    dsa_blocks = math.ceil(max_model_len / dsa_sample.block_size) if dsa_sample is not None else 0
++    c128_blocks = math.ceil(max_model_len / c128_sample.block_size) if c128_sample is not None else 0
++    if swa_sample is not None:
++        swa_win = getattr(swa_sample, "sliding_window", None) or 128
++        swa_blocks = math.ceil((swa_win + mbt) / swa_sample.block_size) + 1
++    else:
++        swa_blocks = 0
++    if state_sample is not None:
++        state_win = getattr(state_sample, "sliding_window", None) or 128
++        state_blocks = math.ceil((state_win + mbt) / state_sample.block_size) + 1
++    else:
++        state_blocks = 0
++    return dsa_blocks, c128_blocks, swa_blocks, state_blocks
++
++
++def _choose_num_slots(
++    vllm_config: VllmConfig,
++    dsa_main_specs: dict[str, KVCacheSpec],
++    dsa_idx_specs: dict[str, KVCacheSpec],
++    hca_c128_specs: dict[str, KVCacheSpec],
++    hca_swa_specs: dict[str, KVCacheSpec],
++    hca_state_specs: dict[str, KVCacheSpec],
++) -> int:
++    num_dsa = len(dsa_main_specs)
++    num_c128 = len(hca_c128_specs)
++    num_swa = len(hca_swa_specs)
++    num_state = len(hca_state_specs)
++
++    min_slots = max(1, num_dsa)
++    max_slots = max(min_slots, num_swa, num_state, math.ceil(num_c128 / 4) if num_c128 else 1)
++
++    dsa_sample = next(iter(dsa_main_specs.values()), None)
++    c128_sample = next(iter(hca_c128_specs.values()), None)
++    swa_sample = next(iter(hca_swa_specs.values()), None)
++    state_sample = next(iter(hca_state_specs.values()), None)
++
++    c128_page = c128_sample.page_size_bytes if c128_sample is not None else _C128_DEFAULT_PAGE_BYTES
++    c128_per_slot = max(1, SLOT_PAGE_BYTES // c128_page)
++    dsa_rope_bytes = sum(max(spec.page_size_bytes - SLOT_PAGE_BYTES, 0) for spec in dsa_main_specs.values())
++    idx_bytes = sum(spec.page_size_bytes for spec in dsa_idx_specs.values())
++
++    dsa_blk, c128_blk, swa_blk, state_blk = _estimate_req_blocks_per_group(
++        vllm_config, dsa_sample, c128_sample, swa_sample, state_sample
++    )
++    dsa_grp = 1 if (dsa_main_specs or dsa_idx_specs) else 0
++
++    best_slots = min_slots
++    best_cost = float("inf")
++    for s in range(min_slots, max_slots + 1):
++        c128_grps = math.ceil(num_c128 / (s * c128_per_slot)) if num_c128 else 0
++        swa_grps = math.ceil(num_swa / s) if num_swa else 0
++        state_grps = math.ceil(num_state / s) if num_state else 0
++        req_blocks = dsa_grp * dsa_blk + c128_grps * c128_blk + swa_grps * swa_blk + state_grps * state_blk
++        bytes_per_block = s * SLOT_PAGE_BYTES + dsa_rope_bytes + idx_bytes
++        cost = req_blocks * bytes_per_block
++        if cost < best_cost:
++            best_cost = cost
++            best_slots = s
++    return best_slots
++
++
++def get_ernie5_5_kv_cache_groups(
++    vllm_config: VllmConfig,
++    kv_cache_spec: dict[str, KVCacheSpec],
++) -> list[KVCacheGroupSpec]:
++    dsa_main_specs, dsa_idx_specs, hca_c128_specs, hca_swa_specs, hca_state_specs = _classify_ernie5_5_specs(
++        kv_cache_spec
++    )
++    num_slots = _choose_num_slots(
++        vllm_config, dsa_main_specs, dsa_idx_specs, hca_c128_specs, hca_swa_specs, hca_state_specs
++    )
++
++    groups: list[KVCacheGroupSpec] = []
++
++    if dsa_main_specs or dsa_idx_specs:
++        ordered_dsa = {**dsa_main_specs, **dsa_idx_specs}
++        uniform_dsa = UniformTypeKVCacheSpecs.from_specs(ordered_dsa)
++        assert uniform_dsa is not None, "Failed to unify ERNIE-5.5 DSA + Indexer specs."
++        groups.append(KVCacheGroupSpec(list(ordered_dsa.keys()), uniform_dsa))
++
++    if hca_c128_specs:
++        c128_page = next(iter(hca_c128_specs.values())).page_size_bytes
++        c128_per_slot = max(1, SLOT_PAGE_BYTES // c128_page)
++        c128_group_size = num_slots * c128_per_slot
++        for chunk in _chunk_dict(hca_c128_specs, c128_group_size):
++            uniform = UniformTypeKVCacheSpecs.from_specs(chunk)
++            assert uniform is not None, "Failed to unify ERNIE-5.5 HCA C128 specs."
++            groups.append(KVCacheGroupSpec(list(chunk.keys()), uniform))
++
++    for spec_dict, label in (
++        (hca_swa_specs, "HCA SWA"),
++        (hca_state_specs, "HCA State"),
++    ):
++        if spec_dict:
++            for chunk in _chunk_dict(spec_dict, num_slots):
++                uniform = UniformTypeKVCacheSpecs.from_specs(chunk)
++                assert uniform is not None, f"Failed to unify ERNIE-5.5 {label} specs."
++                groups.append(KVCacheGroupSpec(list(chunk.keys()), uniform))
++
++    return groups
++
++
++def _group_spec_dict(group: KVCacheGroupSpec) -> dict[str, KVCacheSpec]:
++    if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
++        return group.kv_cache_spec.kv_cache_specs
++    return {name: group.kv_cache_spec for name in group.layer_names}
++
++
++def _collect_group_components(
++    kv_cache_groups: list[KVCacheGroupSpec],
++) -> tuple[
++    list[tuple[str, KVCacheSpec]],
++    list[tuple[str, KVCacheSpec]],
++    list[list[tuple[str, KVCacheSpec]]],
++    list[list[tuple[str, KVCacheSpec]]],
++    list[list[tuple[str, KVCacheSpec]]],
++    int,
++]:
++    dsa_main: list[tuple[str, KVCacheSpec]] = []
++    dsa_idx: list[tuple[str, KVCacheSpec]] = []
++    c128_groups: list[list[tuple[str, KVCacheSpec]]] = []
++    swa_groups: list[list[tuple[str, KVCacheSpec]]] = []
++    state_groups: list[list[tuple[str, KVCacheSpec]]] = []
++
++    for group in kv_cache_groups:
++        specs = _group_spec_dict(group)
++        d_m, d_i, c128, swa, state = _classify_ernie5_5_specs(specs)
++        for name in group.layer_names:
++            if name in d_m:
++                dsa_main.append((name, d_m[name]))
++            elif name in d_i:
++                dsa_idx.append((name, d_i[name]))
++        if c128:
++            c128_groups.append([(name, c128[name]) for name in group.layer_names if name in c128])
++        if swa:
++            swa_groups.append([(name, swa[name]) for name in group.layer_names if name in swa])
++        if state:
++            state_groups.append([(name, state[name]) for name in group.layer_names if name in state])
++
++    num_slots = max(1, len(dsa_main))
++    if swa_groups:
++        num_slots = max(num_slots, max(len(g) for g in swa_groups))
++    if state_groups:
++        num_slots = max(num_slots, max(len(g) for g in state_groups))
++    if c128_groups:
++        c128_page = c128_groups[0][0][1].page_size_bytes
++        c128_per_slot = max(1, SLOT_PAGE_BYTES // c128_page)
++        num_slots = max(num_slots, math.ceil(max(len(g) for g in c128_groups) / c128_per_slot))
++
++    return dsa_main, dsa_idx, c128_groups, swa_groups, state_groups, num_slots
++
++
++def get_ernie5_5_pool_bytes_per_block(kv_cache_groups: list[KVCacheGroupSpec]) -> int:
++    dsa_main, dsa_idx, _, _, _, num_slots = _collect_group_components(kv_cache_groups)
++    total = num_slots * SLOT_PAGE_BYTES
++    for _, spec in dsa_main:
++        total += max(spec.page_size_bytes - SLOT_PAGE_BYTES, 0)
++    for _, spec in dsa_idx:
++        total += spec.page_size_bytes
++    return total
++
++
++def get_ernie5_5_kv_cache_config(
++    vllm_config: VllmConfig,
++    kv_cache_groups: list[KVCacheGroupSpec],
++    available_memory: int,
++) -> KVCacheConfig:
++    bytes_per_block = get_ernie5_5_pool_bytes_per_block(kv_cache_groups)
++    num_blocks = may_override_num_blocks(vllm_config, max(available_memory // bytes_per_block, 0))
++    dsa_main, dsa_idx, c128_groups, swa_groups, state_groups, num_slots = _collect_group_components(kv_cache_groups)
++
++    slot_entries: list[list[tuple[str, int]]] = [[] for _ in range(num_slots)]
++
++    for slot_idx, (name, _) in enumerate(dsa_main):
++        slot_entries[slot_idx].append((name, 0))
++
++    for swa_grp in swa_groups:
++        for slot_idx, (name, _) in enumerate(swa_grp):
++            slot_entries[slot_idx].append((name, 0))
++
++    for state_grp in state_groups:
++        for slot_idx, (name, _) in enumerate(state_grp):
++            slot_entries[slot_idx].append((name, 0))
++
++    if c128_groups:
++        c128_page = c128_groups[0][0][1].page_size_bytes
++        c128_per_slot = max(1, SLOT_PAGE_BYTES // c128_page)
++        for grp_idx, c128_grp in enumerate(c128_groups):
++            for layer_idx_in_grp, (name, _) in enumerate(c128_grp):
++                slot_idx = layer_idx_in_grp % num_slots
++                sub_idx = layer_idx_in_grp // num_slots
++                in_slot_offset = sub_idx * c128_page
++                assert in_slot_offset + c128_page <= SLOT_PAGE_BYTES, (
++                    f"C128 sub_idx={sub_idx} offset={in_slot_offset} exceeds slot {SLOT_PAGE_BYTES}"
++                )
++                slot_entries[slot_idx].append((name, in_slot_offset))
++
++    tensors: list[KVCacheTensor] = []
++    slot_size = SLOT_PAGE_BYTES * num_blocks
++    for slot_idx, entries in enumerate(slot_entries):
++        if not entries:
++            continue
++        slot_base = slot_idx * slot_size
++        by_offset: dict[int, list[str]] = {}
++        for name, in_slot_offset in entries:
++            by_offset.setdefault(in_slot_offset, []).append(name)
++        for in_slot_offset, names in sorted(by_offset.items()):
++            tensors.append(
++                KVCacheTensor(
++                    size=slot_size,
++                    layers=names,
++                    offset=slot_base + in_slot_offset,
++                    layer_stride=0,
++                    block_stride=SLOT_PAGE_BYTES,
++                )
++            )
++
++    rope_base = num_slots * slot_size
++    for name, spec in dsa_main:
++        rope_bytes = spec.page_size_bytes - SLOT_PAGE_BYTES
++        if rope_bytes > 0:
++            rope_size = rope_bytes * num_blocks
++            tensors.append(
++                KVCacheTensor(
++                    size=rope_size,
++                    layers=[name],
++                    offset=rope_base,
++                    layer_stride=0,
++                    block_stride=rope_bytes,
++                )
++            )
++            rope_base += rope_size
++
++    for name, spec in dsa_idx:
++        page_size = spec.page_size_bytes
++        tensors.append(
++            KVCacheTensor(
++                size=page_size * num_blocks,
++                layers=[name],
++                offset=0,
++                layer_stride=0,
++                block_stride=page_size,
++            )
++        )
++
++    return KVCacheConfig(
++        num_blocks=num_blocks,
++        kv_cache_tensors=tensors,
++        kv_cache_groups=kv_cache_groups,
++        prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
++    )
++
++
++def get_ernie5_5_max_memory_usage(
++    vllm_config: VllmConfig,
++    kv_cache_groups: list[KVCacheGroupSpec],
++) -> int:
++    bytes_per_block = get_ernie5_5_pool_bytes_per_block(kv_cache_groups)
++    required_blocks = sum(
++        (group.kv_cache_spec.max_memory_usage_bytes(vllm_config) + group.kv_cache_spec.page_size_bytes - 1)
++        // group.kv_cache_spec.page_size_bytes
++        for group in kv_cache_groups
++    )
++    return required_blocks * bytes_per_block
+diff --git a/vllm_ascend/models/ernie5_5/chat.py b/vllm_ascend/models/ernie5_5/chat.py
+new file mode 100644
+index 0000000..2657ba2
+--- /dev/null
++++ b/vllm_ascend/models/ernie5_5/chat.py
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Register the ERNIE 5.5 Python chat protocol separately from model loading."""
++
++
++def register_ernie55_chat() -> None:
++    from vllm.reasoning import ReasoningParserManager
++    from vllm.renderers.registry import RENDERER_REGISTRY
++    from vllm.tokenizers.registry import TokenizerRegistry
++    from vllm.tool_parsers import ToolParserManager
++
++    mode = "ernie5_5"
++    package = "vllm_ascend.models.ernie5_5"
++    TokenizerRegistry.register(mode, "vllm.tokenizers.hf", "CachedHfTokenizer")
++    RENDERER_REGISTRY.register(mode, f"{package}.renderer", "Ernie5_5Renderer")
++    ReasoningParserManager.register_lazy_module("ernie5", f"{package}.parser", "Ernie5ParserReasoningAdapter")
++    ToolParserManager.register_lazy_module("ernie5", f"{package}.tool_parser", "Ernie5ToolParser")
+diff --git a/vllm_ascend/models/ernie5_5/dsa.py b/vllm_ascend/models/ernie5_5/dsa.py
+new file mode 100644
+index 0000000..879067d
+--- /dev/null
++++ b/vllm_ascend/models/ernie5_5/dsa.py
+@@ -0,0 +1,486 @@
++# SPDX-License-Identifier: Apache-2.0
++"""ERNIE-5.5 DSA (SFA + Lightning Indexer + SWA merge + attn_sink + VHA + o_gate) on Ascend A2."""
++
++from __future__ import annotations
++
++import torch
++import torch.nn as nn
++import torch_npu
++from vllm.compilation.breakable_cudagraph import eager_break_during_capture
++from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
++from vllm.distributed import get_tensor_model_parallel_world_size
++from vllm.forward_context import ForwardContext, get_forward_context
++from vllm.logger import init_logger
++from vllm.utils.torch_utils import direct_register_custom_op
++from vllm_ascend.attention.mla_v1 import AscendMLAAttention
++from vllm.model_executor.layers.layernorm import RMSNorm
++from vllm.model_executor.layers.linear import (
++    UnquantizedLinearMethod,
++    ColumnParallelLinear,
++    MergedColumnParallelLinear,
++    ReplicatedLinear,
++    RowParallelLinear,
++)
++from vllm.model_executor.layers.quantization import QuantizationConfig
++from vllm.model_executor.layers.rotary_embedding import get_rope
++from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
++from vllm.model_executor.utils import replace_parameter
++
++from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
++from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl
++from vllm_ascend.attention.utils import PreprocessType
++from vllm_ascend.device.device_op import DeviceOperator
++from vllm_ascend.ops.mla import IndexerWrapper
++
++from .vha import VHAPostMix
++
++logger = init_logger(__name__)
++
++
++class Ernie5_5DSAIndexer(nn.Module):
++    """ERNIE-5.5 Lightning Indexer weight module wrapped by IndexerWrapper."""
++
++    def __init__(
++        self,
++        vllm_config: VllmConfig,
++        config,
++        hidden_size: int,
++        q_lora_rank: int,
++        quant_config: QuantizationConfig | None,
++        cache_config: CacheConfig | None,
++        topk_indices_buffer: torch.Tensor | None = None,
++        prefix: str = "",
++    ) -> None:
++        super().__init__()
++        self.vllm_config = vllm_config
++        self.config = config
++        self.topk_tokens = int(config.index_topk)
++        self.n_head = int(config.index_n_heads)
++        self.head_dim = int(config.index_head_dim)
++        self.rope_dim = int(config.hybrid_mla_qk_rope_head_dim)
++        self.q_lora_rank = int(q_lora_rank)
++        self.softmax_scale = self.head_dim**-0.5
++
++        self.wq_b = ReplicatedLinear(
++            self.q_lora_rank,
++            self.n_head * self.head_dim,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.wq_b",
++        )
++        self.wk_weights_proj = MergedColumnParallelLinear(
++            hidden_size,
++            [self.head_dim, self.n_head],
++            bias=False,
++            quant_config=None,
++            disable_tp=True,
++            prefix=f"{prefix}.wk_weights_proj",
++        )
++        # Checkpoint stores k_norm.weight / k_norm.bias in BF16.
++        self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
++        self.topk_indices_buffer = topk_indices_buffer
++        assert cache_config is not None
++        self.k_cache = DeepseekV32IndexerCache(
++            head_dim=self.head_dim + self.head_dim // 128 * 4,
++            dtype=torch.uint8,
++            prefix=f"{prefix}.k_cache",
++            cache_config=cache_config,
++        )
++
++    @classmethod
++    def get_ascend_indexer_backend_cls(cls, vllm_indexer: nn.Module):
++        return AscendErnie5_5IndexerBackend
++
++
++class AscendErnie5_5IndexerBackend(AscendSFAIndexerBackend):
++    """ERNIE-5.5 indexer backend: NeoX partial RoPE + native lightning indexer."""
++
++    def __init__(self, vllm_indexer: nn.Module, qk_rope_head_dim: int) -> None:
++        super().__init__(vllm_indexer, qk_rope_head_dim)
++        self.is_rope_neox_style = True
++        self.use_torch_npu_lightning_indexer = True
++
++
++def _merge_swa_topk(
++    topk_indices: torch.Tensor,
++    positions: torch.Tensor,
++    window: int,
++) -> torch.Tensor:
++    """Merge causal top-k and sliding-window indices with suffix-only padding."""
++    if topk_indices.dim() == 3:
++        topk_indices = topk_indices.squeeze(1)
++    topk = topk_indices.to(torch.int32)
++    p = positions[:topk.shape[0]].to(torch.int32)
++    win_start = p - (window - 1)
++    # The causal indexer already limits hits to p. Drop hits covered by the window.
++    topk_dedup = torch.where((topk >= 0) & (topk < win_start.unsqueeze(-1)), topk, -1)
++    offsets = torch.arange(window - 1, -1, -1, device=p.device, dtype=torch.int32)
++    win_idx = (p.unsqueeze(-1) - offsets.unsqueeze(0)).clamp_min(-1)
++    merged = torch.cat((topk_dedup, win_idx), dim=-1)
++    # Ascend SFA stops at the first -1; a hole silently hides all later keys.
++    return merged.sort(dim=-1, descending=True).values.unsqueeze(1).contiguous()
++
++
++class AscendErnie5_5SFAImpl(AscendSFAImpl):
++    """SFA impl extended for ERNIE-5.5 DSA layers:
++    - forces NATIVE preprocess (since qk_nope=192, v=256 instead of 128);
++    - dequantizes quantized kv_b_proj to act_dtype before W_UK/W_UV split;
++    - merges SWA window with Lightning Indexer top-k;
++    - applies per-head attn_sink via LSE;
++    - applies VHAPostMix + sigmoid(gate_proj(q_c)) before o_proj.
++    """
++
++    def __init__(
++        self,
++        num_heads: int,
++        head_size: int,
++        scale: float,
++        num_kv_heads: int,
++        alibi_slopes: list[float] | None,
++        sliding_window: int | None,
++        kv_cache_dtype: str,
++        logits_soft_cap: float | None,
++        attn_type: str,
++        kv_sharing_target_layer_name: str | None,
++        **kwargs,
++    ) -> None:
++        super().__init__(
++            num_heads=num_heads,
++            head_size=head_size,
++            scale=scale,
++            num_kv_heads=num_kv_heads,
++            alibi_slopes=alibi_slopes,
++            sliding_window=sliding_window,
++            kv_cache_dtype=kv_cache_dtype,
++            logits_soft_cap=logits_soft_cap,
++            attn_type=attn_type,
++            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
++            **kwargs,
++        )
++        self.vha = kwargs.get("vha")
++        self.o_gate = kwargs.get("o_gate")
++        self.attn_sink = kwargs.get("attn_sink")
++        self.swa_window = int(kwargs.get("swa_window") or sliding_window or 128)
++        self._cached_o_gate: torch.Tensor | None = None
++        self._cur_positions: torch.Tensor | None = None
++        self._fused_index_merge = None
++        if kwargs.get("fused_index_merge", False):
++            from .dsa_merge import try_merge_swa_topk
++
++            self._fused_index_merge = try_merge_swa_topk
++
++    def _fused_preprocess_type(self) -> PreprocessType | None:
++        return None
++
++    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
++        if self.kv_b_proj.weight.dtype != act_dtype:
++            w = torch_npu.npu_format_cast(self.kv_b_proj.weight.data.contiguous(), 2)
++            if hasattr(self.kv_b_proj, "weight_scale") and self.kv_b_proj.weight_scale is not None:
++                scl = self.kv_b_proj.weight_scale.data.reshape(-1, 1).float()
++                if w.shape[0] == scl.shape[0]:
++                    w = (w.float() * scl).to(act_dtype)
++                else:
++                    w = (w.t().float() * scl).to(act_dtype)
++            else:
++                w = w.to(act_dtype)
++            replace_parameter(self.kv_b_proj, "weight", w.contiguous())
++            self.kv_b_proj.quant_method = UnquantizedLinearMethod()
++            for attr in ("weight_scale", "weight_offset", "input_scale", "input_offset", "deq_scale", "quant_bias"):
++                if hasattr(self.kv_b_proj, attr):
++                    try:
++                        delattr(self.kv_b_proj, attr)
++                    except AttributeError:
++                        setattr(self.kv_b_proj, attr, None)
++        super().process_weights_after_loading(act_dtype)
++
++    def _q_proj_and_k_up_proj(self, x: torch.Tensor):
++        if self.o_gate is not None:
++            gate_out = self.o_gate(x)
++            if isinstance(gate_out, tuple):
++                gate_out = gate_out[0]
++            self._cached_o_gate = torch.sigmoid(gate_out)
++        else:
++            self._cached_o_gate = None
++        return super()._q_proj_and_k_up_proj(x)
++
++    def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata) -> None:
++        super()._prepare_indexer_metadata(indexer_metadata, attn_metadata)
++        if self.swa_window > 0:
++            indexer_metadata.topk_selector = self._ernie_topk_selector
++
++    def _ernie_topk_selector(self, q_li, weights, indexer, indexer_metadata, q_li_scale):
++        q_shape_ori = (
++            (q_li.shape[0] // indexer.n_head, indexer.n_head, indexer.head_dim)
++            if q_li.dim() == 2
++            else q_li.shape
++        )
++        topk_indices = DeviceOperator.indexer_select_post_process(
++            q_li,
++            q_li_scale,
++            q_shape_ori,
++            weights,
++            indexer.k_cache.kv_cache,
++            0,
++            1,
++            indexer_metadata,
++            indexer_metadata.actual_seq_lengths_query,
++            indexer_metadata.actual_seq_lengths_key,
++            indexer.enable_sparse_li_c8,
++            indexer.enable_sparse_li_c4,
++            indexer.use_torch_npu_lightning_indexer,
++        )
++        if self._cur_positions is not None and self.swa_window > 0:
++            if self._fused_index_merge is not None:
++                merged = self._fused_index_merge(topk_indices, self._cur_positions, self.swa_window)
++                if merged is not None:
++                    logger.info_once("ERNIE-5.5 fused SWA/DSA index merge is active.")
++                    return merged
++            return _merge_swa_topk(topk_indices, self._cur_positions, self.swa_window)
++        return topk_indices
++
++    def _execute_sparse_flash_attention_process(
++        self,
++        ql_nope,
++        q_pe,
++        kv_cache,
++        topk_indices,
++        attn_metadata,
++        actual_seq_lengths_query,
++        actual_seq_lengths_key,
++        block_table=None,
++    ):
++        need_sink = self.attn_sink is not None
++        res = DeviceOperator.execute_sparse_flash_attention_process(
++            self,
++            ql_nope,
++            q_pe,
++            kv_cache,
++            topk_indices,
++            attn_metadata,
++            actual_seq_lengths_query,
++            actual_seq_lengths_key,
++            block_table=block_table,
++            return_lse=need_sink,
++        )
++        if not need_sink:
++            return res
++        attn_out, softmax_max, softmax_sum = res
++        lse = (softmax_max.float() + torch.log(softmax_sum.float())).permute(1, 0, 2).reshape(attn_out.shape[0], -1, 1)
++        sink = self.attn_sink.float().view(1, -1, 1)
++        return (attn_out.float() * torch.sigmoid(lse - sink)).to(attn_out.dtype)
++
++    def _v_up_proj(self, x: torch.Tensor) -> torch.Tensor:
++        out = super()._v_up_proj(x)
++        if self.vha is not None:
++            out = self.vha(out.view(-1, self.local_num_heads, self.v_head_dim)).reshape(
++                -1, self.local_num_heads * self.v_head_dim
++            )
++        if self._cached_o_gate is not None:
++            out = out * self._cached_o_gate[: out.shape[0]]
++            self._cached_o_gate = None
++        return out
++
++    def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
++        try:
++            return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
++        finally:
++            self._cached_o_gate = None
++            self._cur_positions = None
++
++
++class AscendErnie5_5SFABackend(AscendSFABackend):
++    @staticmethod
++    def get_name() -> str:
++        return "ASCEND_ERNIE55_SFA"
++
++    @classmethod
++    def is_mla(cls) -> bool:
++        return True
++
++    @staticmethod
++    def get_impl_cls() -> type[AscendErnie5_5SFAImpl]:
++        return AscendErnie5_5SFAImpl
++
++
++class _Ernie5_5MLAAttention(AscendMLAAttention):
++    """MLAAttention variant whose AscendSFAImpl handles kv_b_proj dequant itself."""
++
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        # DSA layers retain full KV history for Lightning Indexer + SWA merge;
++        # clear config.sliding_window so get_kv_cache_spec() returns MLAAttentionSpec.
++        self.sliding_window = None
++
++    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
++        self.impl.process_weights_after_loading(act_dtype)
++
++
++class Ernie5_5DSAAttention(nn.Module):
++    """ERNIE-5.5 hybrid-MLA DSA layer (layers 7, 14, 21, 28, 35, 42)."""
++
++    def __init__(
++        self,
++        vllm_config: VllmConfig,
++        config,
++        max_position_embeddings: int = 0,
++        cache_config: CacheConfig | None = None,
++        quant_config: QuantizationConfig | None = None,
++        prefix: str = "",
++        reduce_results: bool = True,
++    ) -> None:
++        super().__init__()
++        tp_size = get_tensor_model_parallel_world_size()
++        self.hidden_size = config.hidden_size
++        self.num_heads = config.hybrid_mla_num_attention_heads
++        assert self.num_heads % tp_size == 0
++        self.num_local_heads = self.num_heads // tp_size
++        self.q_lora_rank = config.hybrid_mla_q_lora_rank
++        self.kv_lora_rank = config.hybrid_mla_kv_lora_rank
++        self.qk_nope_head_dim = config.hybrid_mla_qk_nope_head_dim
++        self.qk_rope_head_dim = config.hybrid_mla_qk_rope_head_dim
++        self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
++        self.v_head_dim = config.hybrid_mla_v_head_dim
++        self.scaling = self.qk_head_dim**-0.5
++
++        self.fused_qkv_a_proj = MergedColumnParallelLinear(
++            self.hidden_size,
++            [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
++            bias=False,
++            quant_config=quant_config,
++            disable_tp=True,
++            prefix=f"{prefix}.fused_qkv_a_proj",
++        )
++        self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
++        self.q_b_proj = ColumnParallelLinear(
++            self.q_lora_rank,
++            self.num_heads * self.qk_head_dim,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.q_b_proj",
++        )
++        self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
++        self.kv_b_proj = ColumnParallelLinear(
++            self.kv_lora_rank,
++            self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.kv_b_proj",
++        )
++        self.o_proj = RowParallelLinear(
++            self.num_heads * self.v_head_dim,
++            self.hidden_size,
++            bias=False,
++            reduce_results=reduce_results,
++            quant_config=quant_config,
++            prefix=f"{prefix}.o_proj",
++        )
++        self.gate_proj = ColumnParallelLinear(
++            self.q_lora_rank,
++            self.num_heads * self.v_head_dim,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.gate_proj",
++        )
++        self.vha = VHAPostMix(num_heads=self.num_heads, group_size=16)
++        self.attn_sink = nn.Parameter(torch.empty(self.num_local_heads, dtype=torch.bfloat16))
++
++        # Registers DSA NeoX RoPE table (rope_theta=8000000) into rotary_embedding globals
++        # consumed by get_cos_and_sin_mla().
++        mla_rope = getattr(config, "mla_rope_parameters", {"rope_type": "default", "rope_theta": 8000000.0})
++        self.rotary_emb = get_rope(
++            self.qk_rope_head_dim,
++            max_position=config.max_position_embeddings,
++            is_neox_style=False,
++            rope_parameters=mla_rope,
++        )
++
++        vllm_indexer = Ernie5_5DSAIndexer(
++            vllm_config=vllm_config,
++            config=config,
++            hidden_size=self.hidden_size,
++            q_lora_rank=self.q_lora_rank,
++            quant_config=quant_config,
++            cache_config=cache_config,
++            prefix=f"{prefix}.indexer",
++        )
++        self.indexer = IndexerWrapper(vllm_indexer, self.qk_rope_head_dim)
++
++        self.prefix = prefix
++        self.mla_attn = _Ernie5_5MLAAttention(
++            num_heads=self.num_local_heads,
++            scale=self.scaling,
++            qk_nope_head_dim=self.qk_nope_head_dim,
++            qk_rope_head_dim=self.qk_rope_head_dim,
++            v_head_dim=self.v_head_dim,
++            q_lora_rank=self.q_lora_rank,
++            kv_lora_rank=self.kv_lora_rank,
++            kv_b_proj=self.kv_b_proj,
++            cache_config=cache_config,
++            quant_config=quant_config,
++            prefix=f"{prefix}.attn",
++            attn_backend=AscendErnie5_5SFABackend,
++            use_sparse=True,
++            indexer=self.indexer,
++            sliding_window=None,
++            # extra_impl_args forwarded to AscendErnie5_5SFAImpl.__init__
++            fused_qkv_a_proj=self.fused_qkv_a_proj,
++            q_a_layernorm=self.q_a_layernorm,
++            q_b_proj=self.q_b_proj,
++            kv_a_layernorm=self.kv_a_layernorm,
++            o_proj=self.o_proj,
++            vha=self.vha,
++            o_gate=self.gate_proj,
++            attn_sink=self.attn_sink,
++            swa_window=config.sliding_window,
++            # FP32 sort keys represent every valid context position exactly.
++            fused_index_merge=(
++                getattr(config, "ernie_dsa_fused_merge", False)
++                and vllm_config.model_config.max_model_len <= 2**24
++            ),
++            layer_name=f"{prefix}.attn",
++        )
++        compilation_config = vllm_config.compilation_config
++        if prefix in compilation_config.static_forward_context:
++            raise ValueError(f"Duplicate layer name: {prefix}")
++        compilation_config.static_forward_context[prefix] = self
++
++    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
++        output = torch.empty((hidden_states.shape[0], self.hidden_size), dtype=hidden_states.dtype, device=hidden_states.device)
++        torch.ops.vllm.ernie55_mla_forward(positions, hidden_states, output, self.prefix)
++        return output
++
++
++@eager_break_during_capture
++def ernie55_mla_forward(
++    positions: torch.Tensor,
++    hidden_states: torch.Tensor,
++    output: torch.Tensor,
++    layer_name: str,
++) -> None:
++    forward_context: ForwardContext = get_forward_context()
++    self = forward_context.no_compile_layers[layer_name]
++    self.mla_attn.impl._cur_positions = positions
++    if forward_context.attn_metadata:
++        attn_metadata = forward_context.attn_metadata[self.mla_attn.layer_name]
++    else:
++        attn_metadata = forward_context.attn_metadata
++    kv_cache = self.mla_attn.kv_cache
++    self.mla_attn.impl.forward(self.mla_attn.layer_name, hidden_states, kv_cache, attn_metadata, output)
++
++
++def ernie55_mla_forward_fake(
++    positions: torch.Tensor,
++    hidden_states: torch.Tensor,
++    output: torch.Tensor,
++    layer_name: str,
++) -> None:
++    return
++
++
++direct_register_custom_op(
++    op_name="ernie55_mla_forward",
++    op_func=ernie55_mla_forward,
++    mutates_args=["output"],
++    fake_impl=ernie55_mla_forward_fake,
++    dispatch_key="PrivateUse1",
++)
+diff --git a/vllm_ascend/models/ernie5_5/dsa_merge.py b/vllm_ascend/models/ernie5_5/dsa_merge.py
+new file mode 100644
+index 0000000..4ebe886
+--- /dev/null
++++ b/vllm_ascend/models/ernie5_5/dsa_merge.py
+@@ -0,0 +1,61 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Fused ERNIE sliding-window and top-k sparse attention index merge."""
++
++import torch
++from vllm.triton_utils import tl, triton
++
++try:
++    from vllm_ascend.ops.triton.sparse_index_remap import _sort
++except ImportError:
++    try:
++        from vllm.triton_utils import HAS_TRITON
++        from vllm_ascend.ops.triton.triton_utils import _resolve_triton_ascend_op
++
++        _sort = _resolve_triton_ascend_op("sort") if HAS_TRITON else None
++    except ImportError:
++        _sort = getattr(tl, "sort", None)
++
++
++@triton.jit
++def _merge_swa_topk_kernel(indices, positions, out, K: tl.constexpr, W: tl.constexpr):
++    row = tl.program_id(0)
++    position = tl.load(positions + row).to(tl.int32)
++    window_offsets = tl.arange(0, W)
++    tl.store(out + row * (K + W) + window_offsets, tl.maximum(position - window_offsets, -1))
++    offsets = tl.arange(0, K)
++    dst = out + row * (K + W) + W + offsets
++    if position >= W:
++        ids = tl.load(indices + row * K + offsets).to(tl.int32)
++        valid = (ids >= 0) & (ids <= position - W)
++        # Every retained position is below the configured context limit, so the
++        # FP32 sort keys are exact. The window is already ahead in sort order.
++        older = _sort(tl.where(valid, ids, -1).to(tl.float32), descending=True)
++        tl.store(dst, older.to(tl.int32))
++    else:
++        tl.store(dst, -1)
++
++
++def try_merge_swa_topk(
++    indices: torch.Tensor, positions: torch.Tensor, window: int,
++) -> torch.Tensor | None:
++    """Return the fused exact-order result for the validated ERNIE geometry."""
++    rows = indices.shape[0]
++    if (
++        _sort is None
++        or indices.device.type != "npu"
++        or positions.device != indices.device
++        or positions.ndim != 1
++        or positions.shape[0] < rows
++        or indices.dtype != torch.int32
++        or positions.dtype not in (torch.int32, torch.int64)
++        or indices.ndim not in (2, 3)
++        or (indices.ndim == 3 and indices.shape[1] != 1)
++        or indices.shape[-1] != 2048
++        or window != 128
++        or not (indices.is_contiguous() and positions.is_contiguous())
++    ):
++        return None
++    output = torch.empty((rows, 1, 2176), dtype=torch.int32, device=indices.device)
++    if rows:
++        _merge_swa_topk_kernel[(rows,)](indices, positions, output, 2048, 128)
++    return output
+diff --git a/vllm_ascend/models/ernie5_5/dspark.py b/vllm_ascend/models/ernie5_5/dspark.py
+new file mode 100644
+index 0000000..3d329aa
+--- /dev/null
++++ b/vllm_ascend/models/ernie5_5/dspark.py
+@@ -0,0 +1,291 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Bundled ERNIE-5.5 DSpark drafter for Ascend."""
++
++import re
++from collections.abc import Iterable
++
++import torch
++from torch import nn
++from vllm import envs
++from vllm.compilation.decorators import support_torch_compile
++from vllm.config import VllmConfig
++from vllm.forward_context import get_forward_context, is_forward_context_available
++from vllm.logger import init_logger
++from vllm.model_executor.layers.layernorm import RMSNorm
++from vllm.model_executor.layers.linear import MergedColumnParallelLinear, ReplicatedLinear
++from vllm.model_executor.layers.logits_processor import LogitsProcessor
++from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSparkMarkovHead
++from vllm.model_executor.models.utils import maybe_prefix
++
++from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
++from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_padding_mask, sp_shard
++from vllm_ascend.ops.layernorm import AscendRMSNorm
++from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
++
++from .mhc import mhc_head
++from .model import Ernie5_5DecoderLayer, Ernie5_5ForCausalLM, Ernie5_5MixtureOfExperts
++
++logger = init_logger(__name__)
++_DRAFT_PREFIX = "model.mtp."
++# Expected absent biases in the bundled W4A8 draft checkpoint. AscendRMSNorm
++# may allocate these from the global quantization description.
++_W4A8_OPTIONAL_NORM_BIASES = {"model.feature_norm.bias", "model.norm.bias"} | {
++    f"{_DRAFT_PREFIX}{stage}.{norm}.bias"
++    for stage in range(3)
++    for norm in (
++        "input_layernorm",
++        "post_attention_layernorm",
++        "self_attn.q_norm",
++        "self_attn.q_norm_without_weight",
++        "self_attn.kv_norm",
++        "mlp.routed_output_transform.latent_norm",
++    )
++}
++
++
++def _validate_context_slots(
++    slots: list[torch.Tensor | None], stages: int, tokens: int
++) -> None:
++    if not isinstance(slots, list) or len(slots) != stages:
++        raise ValueError(f"Expected one ERNIE DSpark slot mapping per stage ({stages})")
++    for stage, mapping in enumerate(slots):
++        if not isinstance(mapping, torch.Tensor) or mapping.ndim not in (1, 2) or mapping.shape[0] != tokens:
++            raise ValueError(f"ERNIE DSpark stage {stage} needs a slot mapping for {tokens} tokens")
++
++
++class Ernie5_5DSparkModel(nn.Module):
++    def __init__(self, vllm_config: VllmConfig, prefix: str) -> None:
++        super().__init__()
++        spec = vllm_config.speculative_config
++        assert spec is not None
++        config = spec.draft_model_config.hf_config
++        self.config = config
++        self.vllm_config = vllm_config
++        self.use_sequence_parallel_moe = vllm_config.parallel_config.use_sequence_parallel_moe
++        target = spec.target_model_config.hf_config
++        if vllm_config.parallel_config.pipeline_parallel_size != 1:
++            raise ValueError("Bundled ERNIE DSpark only supports PP=1")
++        self.feature_projection = ReplicatedLinear(
++            config.hidden_size * len(config.dspark_target_layer_ids),
++            config.hidden_size,
++            bias=False,
++            return_bias=False,
++            quant_config=vllm_config.quant_config,
++            prefix=maybe_prefix(prefix, "mtp.feature_projection"),
++        )
++        self.feature_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
++        self.mtp = nn.ModuleList(
++            Ernie5_5DecoderLayer(
++                vllm_config,
++                prefix=maybe_prefix(prefix, f"mtp.{i}"),
++                config=target,
++                is_draft_layer=True,
++            )
++            for i in range(config.num_hidden_layers)
++        )
++        self.context_wkv_proj = MergedColumnParallelLinear(
++            config.hidden_size,
++            [target.head_dim] * len(self.mtp),
++            bias=False,
++            return_bias=False,
++            quant_config=vllm_config.quant_config,
++            disable_tp=True,
++            prefix=maybe_prefix(prefix, "mtp.0.self_attn.wkv"),
++        )
++        self.hc_head_fn = nn.Parameter(
++            torch.empty(config.hc_mult * config.hidden_size, config.hc_mult, dtype=torch.float32),
++            requires_grad=False,
++        )
++        self.hc_head_scale = nn.Parameter(torch.empty(1, dtype=torch.float32), requires_grad=False)
++        self.hc_head_base = nn.Parameter(torch.empty(config.hc_mult, dtype=torch.float32), requires_grad=False)
++        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
++        self.markov_head = DSparkMarkovHead(
++            config.vocab_size, config.vocab_size, config.dspark_markov_rank,
++            prefix=maybe_prefix(prefix, "markov_head"),
++        )
++        self.confidence_head = (
++            DSparkConfidenceHead(config.hidden_size + config.dspark_markov_rank,
++                                 prefix=maybe_prefix(prefix, "confidence_head"))
++            if spec.enable_adaptive_verification else None
++        )
++
++    def get_draft_kv_cache_layer_names(self) -> list[str]:
++        return [stage.self_attn.dsa_attn.swa_cache_layer.prefix for stage in self.mtp]
++
++    def combine_hidden_states(self, states: torch.Tensor) -> torch.Tensor:
++        return self.feature_norm(self.feature_projection(states))
++
++    def precompute_and_store_context_kv(
++        self,
++        context_states: torch.Tensor,
++        context_positions: torch.Tensor,
++        context_slot_mappings: list[torch.Tensor | None] | None = None,
++    ) -> None:
++        if not context_positions.numel():
++            return
++        if context_slot_mappings is not None:
++            _validate_context_slots(context_slot_mappings, len(self.mtp), context_positions.numel())
++        attns = [stage.self_attn for stage in self.mtp]
++        cos, sin = get_cos_and_sin_dsa(
++            context_positions, layer_names=[a.rotary_emb.layername for a in attns]
++        )
++        plan = get_dsa_attn_kv_plan(self.vllm_config)
++        kv_all = self.context_wkv_proj(context_states).view(context_states.shape[0], len(attns), -1)
++        for i, attn in enumerate(attns):
++            # Each stage uses the same WKV weights for context and query tokens.
++            kv = attn.kv_norm(kv_all[:, i, :])
++            rope = attn.rotary_emb
++            rope(kv[:, attn.nope_head_dim :].unsqueeze(1), cos[rope.layername], sin[rope.layername])
++            if context_slot_mappings is None:  # profiling/warm-up only
++                continue
++            slots = context_slot_mappings[i]
++            assert slots is not None  # validated before any cache write
++            swa = attn.dsa_attn.swa_cache_layer
++            cache = swa.kv_cache
++            while isinstance(cache, (tuple, list)) and len(cache) == 1:
++                cache = cache[0]
++            if slots.ndim == 1:
++                slots = plan.format_dsa_slot_mapping(slots, swa.block_size)
++            plan.dsa_kv_compress_scatter(cache, kv.view(-1, 1, attn.head_dim), slots)
++
++    def forward(self, input_ids, positions, inputs_embeds=None) -> torch.Tensor:
++        c = self.config
++        full_num_tokens = positions.shape[0]
++        if inputs_embeds is None:
++            inputs_embeds = self.embed_tokens(input_ids)
++        forward_context = None
++        orig_is_padding = None
++        if self.use_sequence_parallel_moe:
++            if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
++                forward_context = get_forward_context()
++                orig_is_padding = forward_context.is_padding
++                forward_context.is_padding = sp_padding_mask(orig_is_padding, inputs_embeds)
++            inputs_embeds = sp_shard(inputs_embeds)
++        states = inputs_embeds.unsqueeze(1).repeat(1, c.hc_mult, 1)
++        for stage in self.mtp:
++            states = stage(positions, states)
++        if forward_context is not None:
++            forward_context.is_padding = orig_is_padding
++        hidden_states = mhc_head(
++            states, self.hc_head_fn, self.hc_head_scale, self.hc_head_base,
++            hc_mult=c.hc_mult, hc_sinkhorn_iters=c.hc_sinkhorn_iters,
++            norm_eps=c.rms_norm_eps, hc_eps=c.hc_eps,
++        )
++        if self.use_sequence_parallel_moe:
++            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
++        return hidden_states
++
++
++@support_torch_compile(dynamic_arg_dims={"input_ids": 0, "positions": 0, "inputs_embeds": 0})
++class Ernie5_5DSparkForCausalLM(nn.Module, Ernie5_5MixtureOfExperts):
++    has_own_embed_tokens = False
++    has_own_lm_head = False
++    draft_id_to_target_id = None
++    packed_modules_mapping = Ernie5_5ForCausalLM.packed_modules_mapping
++
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        super().__init__()
++        self.model = Ernie5_5DSparkModel(vllm_config, maybe_prefix(prefix, "model"))
++        self.config = self.model.config
++        self.quant_config = vllm_config.quant_config
++        self.logits_processor = LogitsProcessor(self.config.vocab_size)
++        self.set_moe_parameters(self.model.mtp)
++
++    def embed_input_ids(self, input_ids):
++        return self.model.embed_tokens(input_ids)
++
++    def combine_hidden_states(self, states):
++        return self.model.combine_hidden_states(states)
++
++    def get_draft_kv_cache_layer_names(self):
++        return self.model.get_draft_kv_cache_layer_names()
++
++    def get_draft_attn_causal(self):
++        return [False] * len(self.model.mtp)
++
++    def precompute_and_store_context_kv(self, context_states, context_positions, context_slot_mappings=None):
++        self.model.precompute_and_store_context_kv(context_states, context_positions, context_slot_mappings)
++
++    def forward(self, input_ids, positions, inputs_embeds=None):
++        return self.model(input_ids, positions, inputs_embeds)
++
++    def compute_logits(self, states):
++        return self.logits_processor(self.lm_head, self.model.norm(states))
++
++    compute_draft_logits = compute_logits
++
++    def postprocess_draft_logits(self, logits):
++        if getattr(self.config, "multimax", None) == "lm_head":
++            return self.lm_head.multimax(logits).masked_fill_(logits.isneginf(), float("-inf"))
++        return logits
++
++    def map_draft_to_target(self, ids):
++        return ids
++
++    def markov_embed(self, ids):
++        return self.model.markov_head.embed(ids)
++
++    def markov_bias(self, markov_embed):
++        return self.model.markov_head.bias(markov_embed, self.logits_processor)
++
++    def compute_confidence(self, head_hidden, markov_embed):
++        return torch.sigmoid(self.model.confidence_head(head_hidden, markov_embed))
++
++    @staticmethod
++    def is_unused_checkpoint_weight(name: str) -> bool:
++        return not name.startswith(_DRAFT_PREFIX)
++
++    @staticmethod
++    def _rewrite_weight_name(name: str) -> str:
++        # First map stage leaves with the same rules as the target HCA/MoE.
++        # Use a known HCA index for that mapping, regardless of the stage index.
++        rest = name.removeprefix(_DRAFT_PREFIX)
++        stage, _, leaf = rest.partition(".")
++        if stage.isdecimal():
++            mapped = Ernie5_5ForCausalLM._rewrite_weight_name(f"model.layers.0.{leaf}")
++            assert mapped is not None
++            return mapped.replace("model.layers.0.", f"model.mtp.{stage}.", 1)
++        rest = rest.removeprefix("mhc_contract.")
++        if rest == "confidence_head.projection.weight":
++            rest = "confidence_head.proj.weight"
++        return f"model.{rest}"
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        context_wkv_re = re.compile(r"^model\.mtp\.(\d+)\.self_attn\.linear_kv_proj\.(.+)$")
++        num_mtp = len(self.model.mtp)
++
++        def draft_weights():
++            for name, weight in weights:
++                if self.is_unused_checkpoint_weight(name):
++                    continue
++                if name.startswith(f"{_DRAFT_PREFIX}confidence_head.") and self.model.confidence_head is None:
++                    continue
++                if name == f"{_DRAFT_PREFIX}markov_head.markov_w1.weight":
++                    weight = weight.t().contiguous()
++                yield name, weight
++                match = context_wkv_re.fullmatch(name)
++                if match is not None:
++                    stage_idx = int(match.group(1))
++                    if stage_idx < num_mtp:
++                        stacked_weight = weight.detach()
++                        stacked_weight.shard_id = stage_idx
++                        yield f"{_DRAFT_PREFIX}context_wkv_proj.{match.group(2)}", stacked_weight
++
++        loaded = Ernie5_5ForCausalLM.load_weights(self, draft_weights())
++        optional_biases = {
++            f"{name}.bias"
++            for name, module in self.named_modules()
++            if f"{name}.bias" in _W4A8_OPTIONAL_NORM_BIASES
++            and isinstance(module, AscendRMSNorm)
++            and module.bias is not None
++            and not module.bias_loaded
++        }
++        missing = set(dict(self.named_parameters())) - loaded - optional_biases
++        if missing:
++            raise RuntimeError(f"ERNIE DSpark checkpoint omitted {len(missing)} parameters: {sorted(missing)[:30]}")
++        logger.info(
++            "ERNIE DSpark loaded %d parameter tensors (%d initialized inactive norm biases)",
++            len(loaded),
++            len(optional_biases),
++        )
++        return loaded | optional_biases
+diff --git a/vllm_ascend/models/ernie5_5/mhc.py b/vllm_ascend/models/ernie5_5/mhc.py
+new file mode 100644
+index 0000000..24c3dab
+--- /dev/null
++++ b/vllm_ascend/models/ernie5_5/mhc.py
+@@ -0,0 +1,156 @@
++# SPDX-License-Identifier: Apache-2.0
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++
++
++def mhc_pre(
++    hidden_states: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    *,
++    hc_mult: int = 4,
++    hc_sinkhorn_iters: int = 20,
++    norm_eps: float = 1e-6,
++    hc_eps: float = 1e-6,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Ascend mHC pre block via npu_hc_pre_v2 (exact hc_post_alpha=2.0)."""
++    return torch.ops._C_ascend.npu_hc_pre_v2(
++        hidden_states,
++        hc_fn,
++        hc_scale,
++        hc_base,
++        hc_mult=hc_mult,
++        hc_sinkhorn_iters=hc_sinkhorn_iters,
++        norm_eps=norm_eps,
++        hc_eps=hc_eps,
++    )
++
++
++def mhc_post(
++    x: torch.Tensor,
++    residual: torch.Tensor,
++    post: torch.Tensor,
++    comb: torch.Tensor,
++) -> torch.Tensor:
++    """Apply CANN POST; PRE and POST both use comb[input_stream, output_stream]."""
++    return torch.ops._C_ascend.npu_hc_post(
++        x.unsqueeze(0),
++        residual.unsqueeze(0),
++        post.unsqueeze(0),
++        comb.contiguous().unsqueeze(0),
++    ).squeeze(0)
++
++
++def mhc_pre_reference(
++    hidden_states: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    *,
++    hc_mult: int,
++    hc_sinkhorn_iters: int,
++    norm_eps: float,
++    hc_eps: float,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Unfused ERNIE PRE, using the RMS factor from vLLM-ERNIE."""
++    residual = hidden_states.float()
++    x = residual.flatten(-2)
++    rms = x.square().mean(dim=-1, keepdim=True).sqrt()
++    mixes = F.linear(x, hc_fn) / (rms + norm_eps)
++    pre, post, comb = mixes.split((hc_mult, hc_mult, hc_mult * hc_mult), dim=-1)
++    pre = torch.sigmoid(pre * hc_scale[0] + hc_base[:hc_mult]) + hc_eps
++    post = 2.0 * torch.sigmoid(post * hc_scale[1] + hc_base[hc_mult : 2 * hc_mult])
++    comb = (comb * hc_scale[2] + hc_base[2 * hc_mult :]).unflatten(-1, (hc_mult, hc_mult))
++
++    comb = comb.softmax(dim=-1) + hc_eps
++    comb = comb / (comb.sum(dim=-2, keepdim=True) + hc_eps)
++    for _ in range(hc_sinkhorn_iters - 1):
++        comb = comb / (comb.sum(dim=-1, keepdim=True) + hc_eps)
++        comb = comb / (comb.sum(dim=-2, keepdim=True) + hc_eps)
++
++    layer_input = (pre.unsqueeze(-1) * residual).sum(dim=-2).to(hidden_states.dtype)
++    return layer_input, post, comb
++
++
++def mhc_post_reference(
++    x: torch.Tensor,
++    residual: torch.Tensor,
++    post: torch.Tensor,
++    comb: torch.Tensor,
++) -> torch.Tensor:
++    """Apply ERNIE's residual mix with comb indexed as [input, output]."""
++    mixed = torch.matmul(comb.transpose(-2, -1), residual.float())
++    return (mixed + post.unsqueeze(-1) * x.unsqueeze(-2).float()).to(residual.dtype)
++
++
++def mhc_head(
++    x: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    *,
++    hc_mult: int = 4,
++    hc_sinkhorn_iters: int = 20,
++    norm_eps: float = 1e-6,
++    hc_eps: float = 1e-6,
++) -> torch.Tensor:
++    """Contract [T, hc_mult, H] -> [T, H] using mhc_contract weights."""
++    shape, dtype = x.size(), x.dtype
++    x_flat = x.flatten(1).float()
++    x_norm = x_flat * torch.rsqrt(x_flat.pow(2).mean(dim=-1, keepdim=True) + norm_eps)
++    mixes = torch.matmul(x_norm, hc_fn)
++    pre = torch.sigmoid(mixes * hc_scale + hc_base) + hc_eps
++    y = torch.sum(pre.unsqueeze(-1) * x_flat.view(shape), dim=1)
++    return y.to(dtype)
++
++
++class Ernie5_5MHC(nn.Module):
++    def __init__(
++        self,
++        hc_mult: int,
++        hidden_size: int,
++        hc_sinkhorn_iters: int = 20,
++        hc_eps: float = 1e-6,
++        norm_eps: float = 1e-6,
++        *,
++        impl: str = "native",
++    ) -> None:
++        super().__init__()
++        if impl not in ("native", "reference"):
++            raise ValueError(f"Invalid ernie_mhc_impl={impl!r}, expected 'native' or 'reference'.")
++        self.impl = impl
++        self.hc_mult = hc_mult
++        self.hidden_size = hidden_size
++        self.hc_sinkhorn_iters = hc_sinkhorn_iters
++        self.hc_eps = hc_eps
++        self.norm_eps = norm_eps
++        mix_hc = (2 + hc_mult) * hc_mult
++        hc_dim = hc_mult * hidden_size
++        self.fn = nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32), requires_grad=False)
++        self.base = nn.Parameter(torch.empty(mix_hc, dtype=torch.float32), requires_grad=False)
++        self.scale = nn.Parameter(torch.empty(3, dtype=torch.float32), requires_grad=False)
++
++    def pre(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++        pre_op = mhc_pre_reference if self.impl == "reference" else mhc_pre
++        return pre_op(
++            hidden_states,
++            self.fn,
++            self.scale,
++            self.base,
++            hc_mult=self.hc_mult,
++            hc_sinkhorn_iters=self.hc_sinkhorn_iters,
++            norm_eps=self.norm_eps,
++            hc_eps=self.hc_eps,
++        )
++
++    def post(
++        self,
++        x: torch.Tensor,
++        residual: torch.Tensor,
++        post: torch.Tensor,
++        comb: torch.Tensor,
++    ) -> torch.Tensor:
++        post_op = mhc_post_reference if self.impl == "reference" else mhc_post
++        return post_op(x, residual, post, comb)
+diff --git a/vllm_ascend/models/ernie5_5/model.py b/vllm_ascend/models/ernie5_5/model.py
+new file mode 100644
+index 0000000..1c4da02
+--- /dev/null
++++ b/vllm_ascend/models/ernie5_5/model.py
+@@ -0,0 +1,830 @@
++# SPDX-License-Identifier: Apache-2.0
++"""ERNIE-5.5 hybrid HCA/DSA mHC + Latent-SituMoE model for vLLM-Ascend."""
++
++from __future__ import annotations
++
++import typing
++from collections.abc import Callable, Iterable
++from itertools import islice
++
++import torch
++import torch.nn as nn
++import torch_npu
++from vllm import envs
++from vllm.compilation.decorators import support_torch_compile
++from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
++from vllm.forward_context import get_forward_context, is_forward_context_available
++from vllm.distributed import (
++    get_pp_group,
++    get_tensor_model_parallel_rank,
++    get_tensor_model_parallel_world_size,
++)
++from vllm.model_executor.layers.activation import SituAndMul
++from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
++from vllm.model_executor.layers.layernorm import RMSNorm
++from vllm.model_executor.layers.linear import (
++    ColumnParallelLinear,
++    MergedColumnParallelLinear,
++    ReplicatedLinear,
++    RowParallelLinear,
++)
++from vllm.model_executor.layers.logits_processor import LogitsProcessor
++from vllm.model_executor.layers.quantization import QuantizationConfig
++from vllm_ascend.ops.vocab_parallel_embedding import (
++    AscendParallelLMHead as ParallelLMHead,
++    AscendVocabParallelEmbedding as VocabParallelEmbedding,
++)
++from vllm.model_executor.model_loader.weight_utils import default_weight_loader
++from vllm.model_executor.models.interfaces import EagleModelMixin, MixtureOfExperts, SupportsEagle3, SupportsPP
++from vllm.model_executor.models.utils import (
++    AutoWeightsLoader,
++    PPMissingLayer,
++    is_pp_missing_parameter,
++    make_layers,
++    maybe_prefix,
++)
++from vllm.sequence import IntermediateTensors
++from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
++
++from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
++from vllm_ascend.models.common.ops.sequence_parallel import (
++    sp_all_gather,
++    sp_padding_mask,
++    sp_reduce_scatter,
++    sp_shard,
++)
++from vllm_ascend.models.deepseek_v4.compressor import Compressor
++from vllm_ascend.utils import enable_custom_op
++from vllm_ascend.models.deepseek_v4.model import AscendDeepseekV4SWACache
++from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
++from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
++
++from .dsa import Ernie5_5DSAAttention
++from .mhc import Ernie5_5MHC, mhc_head
++from .moe import Ernie5_5MoE
++from .vha import VHAPostMix
++
++
++class Ernie5_5MLP(nn.Module):
++    """Dense SituGLU MLP for ERNIE-5.5 first_k_dense_replace layers."""
++
++    def __init__(
++        self,
++        config,
++        intermediate_size: int,
++        quant_config: QuantizationConfig | None = None,
++        prefix: str = "",
++        reduce_results: bool = True,
++    ) -> None:
++        super().__init__()
++        self.gate_up_proj = MergedColumnParallelLinear(
++            config.hidden_size,
++            [intermediate_size, intermediate_size],
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.gate_up_proj",
++        )
++        self.down_proj = RowParallelLinear(
++            intermediate_size,
++            config.hidden_size,
++            bias=False,
++            reduce_results=reduce_results,
++            quant_config=quant_config,
++            prefix=f"{prefix}.down_proj",
++        )
++        self.act_fn = SituAndMul(
++            beta=getattr(config, "activation_situ_beta", 4.0),
++            linear_beta=getattr(config, "activation_situ_linear_beta", 25.0),
++        )
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        gate_up, _ = self.gate_up_proj(x)
++        x = self.act_fn(gate_up)
++        out, _ = self.down_proj(x)
++        return out
++
++
++class Ernie5_5HCAAttention(nn.Module):
++    """ERNIE-5.5 HCA C128 compressed sparse attention layer."""
++
++    def __init__(
++        self,
++        vllm_config: VllmConfig,
++        config,
++        max_position_embeddings: int = 0,
++        cache_config: CacheConfig | None = None,
++        quant_config: QuantizationConfig | None = None,
++        prefix: str = "",
++        reduce_results: bool = True,
++        is_draft_layer: bool = False,
++    ) -> None:
++        super().__init__()
++        tp_size = get_tensor_model_parallel_world_size()
++        self.dim = config.hidden_size
++        self.n_heads = config.num_attention_heads
++        self.n_local_heads = self.n_heads // tp_size
++        self.q_lora_rank = config.q_lora_rank
++        self.o_lora_rank = config.o_lora_rank
++        self.head_dim = config.head_dim
++        self.rope_head_dim = config.qk_rope_head_dim
++        self.nope_head_dim = self.head_dim - self.rope_head_dim
++        self.n_groups = config.o_groups
++        self.n_local_groups = self.n_groups // tp_size
++        self.window_size = config.sliding_window
++        self.eps = config.rms_norm_eps
++        self.norm_eps = config.rms_norm_eps
++        self.scale = self.head_dim**-0.5
++
++        layer_idx = int(prefix.split(".")[-2])
++        self.layer_idx = layer_idx
++        self.compress_ratio = 1 if is_draft_layer else int(config.compress_ratios[layer_idx])
++
++        self.attn_sink = nn.Parameter(torch.empty(self.n_local_heads, dtype=torch.float32))
++        self.wq_a = ReplicatedLinear(
++            self.dim,
++            self.q_lora_rank,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.wq_a",
++            return_bias=False,
++        )
++        self.q_norm = RMSNorm(self.q_lora_rank, eps=self.eps)
++        self.q_norm_without_weight = RMSNorm(self.head_dim, eps=self.eps, has_weight=False)
++        self.wq_b = ColumnParallelLinear(
++            self.q_lora_rank,
++            self.n_heads * self.head_dim,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.wq_b",
++            return_bias=False,
++        )
++        self.wkv = ReplicatedLinear(
++            self.dim,
++            self.head_dim,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.wkv",
++            return_bias=False,
++        )
++        self.kv_norm = RMSNorm(self.head_dim, self.norm_eps)
++        self.wo_a = ColumnParallelLinear(
++            self.n_heads * self.head_dim // self.n_groups,
++            self.n_groups * self.o_lora_rank,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.wo_a",
++            return_bias=False,
++        )
++        self.wo_a.skip_weight_nz_conversion = True
++        self.wo_b = RowParallelLinear(
++            self.n_groups * self.o_lora_rank,
++            self.dim,
++            bias=False,
++            reduce_results=reduce_results,
++            quant_config=quant_config,
++            prefix=f"{prefix}.wo_b",
++            return_bias=False,
++        )
++        self.gate_proj = ColumnParallelLinear(
++            self.q_lora_rank,
++            self.n_groups * config.o_lora_rank,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.gate_proj",
++            return_bias=False,
++        )
++        self.vha = VHAPostMix(num_heads=self.n_heads, group_size=16)
++
++        yarn_rope = config.rope_parameters
++        if isinstance(yarn_rope.get("compress"), dict):
++            yarn_rope = yarn_rope["compress"]
++        self.rotary_emb = ComplexExpRotaryEmbedding(
++            vllm_config=vllm_config,
++            layername=f"{prefix}.attn",
++            head_size=self.rope_head_dim,
++            rotary_dim=self.rope_head_dim,
++            max_position_embeddings=max_position_embeddings,
++            is_neox_style=False,
++            scaling_factor=1.0 if is_draft_layer else yarn_rope.get("factor", 1.0),
++            base=config.rope_theta if is_draft_layer else config.compress_rope_theta,
++            apply_yarn_scaling=not is_draft_layer,
++            beta_fast=yarn_rope.get("beta_fast", 32),
++            beta_slow=yarn_rope.get("beta_slow", 1),
++            rope_groups=["default", f"c{self.compress_ratio}"],
++        )
++
++        self.compressor = None
++        if self.compress_ratio > 1:
++            self.compressor = Compressor(
++                vllm_config,
++                config,
++                self.compress_ratio,
++                head_dim=self.head_dim,
++                quant_config=quant_config,
++                cache_config=cache_config,
++                prefix=f"{prefix}.compressor",
++            )
++        kv_cache_dtype = kv_cache_dtype_str_to_dtype(vllm_config.cache_config.cache_dtype, vllm_config.model_config)
++        swa_cache_layer = AscendDeepseekV4SWACache(
++            head_dim=self.head_dim,
++            window_size=self.window_size,
++            dtype=kv_cache_dtype,
++            prefix=f"{prefix}.swa_cache",
++            cache_config=cache_config,
++        )
++        dsa_modules = DSAModules(
++            wq_a=self.wq_a,
++            q_norm=self.q_norm,
++            q_norm_without_weight=self.q_norm_without_weight,
++            wq_b=self.wq_b,
++            wkv=self.wkv,
++            kv_norm=self.kv_norm,
++            wo_a=self.wo_a,
++            wo_b=self.wo_b,
++            attn_sink=self.attn_sink,
++            indexer=None,
++            compressor=self.compressor,
++            swa_cache_layer=swa_cache_layer,
++            vha=self.vha,
++            o_gate=self.gate_proj,
++        )
++        self.dsa_attn = AscendDeepseekSparseAttention(
++            dim=self.dim,
++            n_heads=self.n_heads,
++            scale=self.scale,
++            n_local_heads=self.n_local_heads,
++            q_lora_rank=self.q_lora_rank,
++            o_lora_rank=self.o_lora_rank,
++            head_dim=self.head_dim,
++            rope_head_dim=self.rope_head_dim,
++            nope_head_dim=self.nope_head_dim,
++            eps=self.eps,
++            n_groups=self.n_groups,
++            n_local_groups=self.n_local_groups,
++            window_size=self.window_size,
++            compress_ratio=self.compress_ratio,
++            dsa_modules=dsa_modules,
++            cache_config=cache_config,
++            quant_config=quant_config,
++            prefix=f"{prefix}",
++        )
++
++    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
++        return self.dsa_attn(positions, hidden_states, None)
++
++
++class Ernie5_5DecoderLayer(nn.Module):
++    def __init__(
++        self, vllm_config: VllmConfig, prefix: str, config=None, *, is_draft_layer: bool = False
++    ) -> None:
++        super().__init__()
++        if config is None:
++            config = vllm_config.model_config.hf_config
++        cache_config = vllm_config.cache_config
++        quant_config = vllm_config.quant_config
++        parallel_config = vllm_config.parallel_config
++
++        layer_idx = int(prefix.split(".")[-1])
++        self.layer_idx = layer_idx
++        self.hidden_size = config.hidden_size
++        self.norm_eps = config.rms_norm_eps
++        self.use_sequence_parallel_moe = parallel_config.use_sequence_parallel_moe
++        self.is_moe = is_draft_layer or layer_idx >= config.first_k_dense_replace
++        reduce_results = not self.use_sequence_parallel_moe
++
++        yarn_rope = config.rope_parameters
++        if isinstance(yarn_rope.get("compress"), dict):
++            yarn_rope = yarn_rope["compress"]
++        max_pos = yarn_rope.get("original_max_position_embeddings", config.max_position_embeddings)
++
++        if not is_draft_layer and config.is_dsa_layer(layer_idx):
++            self.self_attn = Ernie5_5DSAAttention(
++                vllm_config=vllm_config,
++                config=config,
++                max_position_embeddings=config.max_position_embeddings,
++                cache_config=cache_config,
++                quant_config=quant_config,
++                prefix=f"{prefix}.self_attn",
++                reduce_results=reduce_results,
++            )
++        else:
++            self.self_attn = Ernie5_5HCAAttention(
++                vllm_config=vllm_config,
++                config=config,
++                max_position_embeddings=config.max_position_embeddings if is_draft_layer else max_pos,
++                cache_config=cache_config,
++                quant_config=quant_config,
++                prefix=f"{prefix}.self_attn",
++                reduce_results=reduce_results,
++                is_draft_layer=is_draft_layer,
++            )
++
++        if not self.is_moe:
++            self.mlp = Ernie5_5MLP(
++                config=config,
++                intermediate_size=config.intermediate_size,
++                quant_config=quant_config,
++                prefix=f"{prefix}.mlp",
++                reduce_results=reduce_results,
++            )
++        else:
++            self.mlp = Ernie5_5MoE(
++                config=config,
++                parallel_config=parallel_config,
++                quant_config=quant_config,
++                prefix=f"{prefix}.mlp",
++            )
++
++        self.input_layernorm = RMSNorm(self.hidden_size, eps=self.norm_eps)
++        self.post_attention_layernorm = RMSNorm(self.hidden_size, eps=self.norm_eps)
++        mhc_impl = getattr(config, "ernie_mhc_impl", "native")
++        self.self_attention_hyper_connection = Ernie5_5MHC(
++            config.hc_mult,
++            self.hidden_size,
++            config.hc_sinkhorn_iters,
++            config.hc_eps,
++            norm_eps=self.norm_eps,
++            impl=mhc_impl,
++        )
++        self.mlp_hyper_connection = Ernie5_5MHC(
++            config.hc_mult,
++            self.hidden_size,
++            config.hc_sinkhorn_iters,
++            config.hc_eps,
++            norm_eps=self.norm_eps,
++            impl=mhc_impl,
++        )
++
++    def rms_norm_cast(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
++        if self.is_moe and get_current_hardware_profile().supports(HardwareCapability.RMS_NORM_CAST) and enable_custom_op():
++            return torch.ops._C_ascend.npu_rms_norm_cast(
++                hidden_states,
++                self.post_attention_layernorm.weight,
++                self.post_attention_layernorm.variance_epsilon,
++            )
++        return self.post_attention_layernorm(hidden_states), None
++
++    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
++        full_num_tokens = positions.shape[0]
++        residual = hidden_states
++        x, post_mix, comb = self.self_attention_hyper_connection.pre(hidden_states)
++        x_in = self.input_layernorm(x)
++        if self.use_sequence_parallel_moe:
++            x_in = sp_all_gather(x_in)[:full_num_tokens]
++        x_attn = self.self_attn(positions, x_in)
++        if self.use_sequence_parallel_moe:
++            x_attn = sp_reduce_scatter(x_attn)
++        hidden_states = self.self_attention_hyper_connection.post(x_attn, residual, post_mix, comb)
++
++        residual2 = hidden_states
++        x2, post_mix2, comb2 = self.mlp_hyper_connection.pre(hidden_states)
++        if self.is_moe:
++            x2_in, x2_fp32 = self.rms_norm_cast(x2)
++            x2_mlp = self.mlp(x2_in, hidden_states_fp32=x2_fp32)
++        else:
++            x2_in = self.post_attention_layernorm(x2)
++            if self.use_sequence_parallel_moe:
++                x2_in = sp_all_gather(x2_in)[:full_num_tokens]
++            x2_mlp = self.mlp(x2_in)
++            if self.use_sequence_parallel_moe:
++                x2_mlp = sp_reduce_scatter(x2_mlp)
++        hidden_states = self.mlp_hyper_connection.post(x2_mlp, residual2, post_mix2, comb2)
++        return hidden_states
++
++
++class Ernie5_5ParallelLMHead(ParallelLMHead):
++    def __init__(self, *args, **kwargs) -> None:
++        super().__init__(*args, **kwargs)
++        self.multimax_ranges = nn.Parameter(torch.zeros(4, dtype=torch.float32), requires_grad=False)
++        self.multimax_ts = nn.Parameter(torch.zeros(4, dtype=torch.float32), requires_grad=False)
++
++    def multimax(self, logits: torch.Tensor) -> torch.Tensor:
++        r = self.multimax_ranges.to(logits.dtype)
++        t = self.multimax_ts.to(logits.dtype)
++        return (
++            logits
++            + t[0] * (r[0] - logits).relu()
++            + t[1] * (logits - r[1]).relu()
++            + t[2] * (r[2] - logits).relu().square()
++            + t[3] * (logits - r[3]).relu().square()
++        )
++
++
++@support_torch_compile(
++    dynamic_arg_dims={"input_ids": 0, "positions": 0, "intermediate_tensors": 0, "inputs_embeds": 0}
++)
++class Ernie5_5Model(nn.Module, EagleModelMixin):
++    aux_hidden_state_layers: tuple[int, ...] = ()
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        super().__init__()
++        config = vllm_config.model_config.hf_config
++        self.config = config
++        self.use_sequence_parallel_moe = vllm_config.parallel_config.use_sequence_parallel_moe
++        self.hc_mult = config.hc_mult
++        self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
++        self.hc_eps = config.hc_eps
++        self.rms_norm_eps = config.rms_norm_eps
++
++        if get_pp_group().is_first_rank:
++            self.embed_tokens = VocabParallelEmbedding(
++                config.vocab_size,
++                config.hidden_size,
++                prefix=f"{prefix}.embed_tokens",
++            )
++        else:
++            self.embed_tokens = PPMissingLayer()
++
++        self.start_layer, self.end_layer, self.layers = make_layers(
++            config.num_hidden_layers,
++            lambda prefix: Ernie5_5DecoderLayer(vllm_config=vllm_config, prefix=prefix, config=config),
++            prefix=f"{prefix}.layers",
++        )
++
++        if get_pp_group().is_last_rank:
++            self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
++            self.hc_head_fn = nn.Parameter(
++                torch.empty(config.hc_mult * config.hidden_size, config.hc_mult, dtype=torch.float32),
++                requires_grad=False,
++            )
++            self.hc_head_base = nn.Parameter(torch.empty(config.hc_mult, dtype=torch.float32), requires_grad=False)
++            self.hc_head_scale = nn.Parameter(torch.empty(1, dtype=torch.float32), requires_grad=False)
++        else:
++            self.norm = PPMissingLayer()
++
++    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
++        return self.embed_tokens(input_ids)
++
++    def make_empty_intermediate_tensors(self, batch_size: int, dtype: torch.dtype, device: torch.device) -> IntermediateTensors:
++        return IntermediateTensors(
++            {"hidden_states": torch.zeros((batch_size, self.hc_mult, self.config.hidden_size), dtype=dtype, device=device)}
++        )
++
++    def forward(
++        self,
++        input_ids: torch.Tensor,
++        positions: torch.Tensor,
++        intermediate_tensors: IntermediateTensors | None = None,
++        inputs_embeds: torch.Tensor | None = None,
++    ) -> torch.Tensor | IntermediateTensors:
++        full_num_tokens = positions.shape[0]
++        pp_group = get_pp_group()
++        forward_context = None
++        orig_is_padding = None
++        if self.use_sequence_parallel_moe and envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
++            forward_context = get_forward_context()
++            orig_is_padding = forward_context.is_padding
++            forward_context.is_padding = sp_padding_mask(
++                orig_is_padding,
++                inputs_embeds if inputs_embeds is not None else positions,
++            )
++
++        if pp_group.is_first_rank:
++            hidden_states = inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
++            if self.use_sequence_parallel_moe:
++                hidden_states = sp_shard(hidden_states)
++            hidden_states = hidden_states.unsqueeze(1).repeat(1, self.hc_mult, 1)
++        else:
++            assert intermediate_tensors is not None
++            hidden_states = intermediate_tensors["hidden_states"]
++            if self.use_sequence_parallel_moe:
++                hidden_states = sp_shard(hidden_states)
++
++        aux_hidden_states = []
++        for layer in islice(self.layers, self.start_layer, self.end_layer):
++            hidden_states = layer(positions, hidden_states)
++            if layer.layer_idx + 1 in self.aux_hidden_state_layers:
++                aux_hidden_state = hidden_states.mean(dim=1)
++                if self.use_sequence_parallel_moe:
++                    aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
++                aux_hidden_states.append(aux_hidden_state)
++
++        if forward_context is not None:
++            forward_context.is_padding = orig_is_padding
++
++        if not pp_group.is_last_rank:
++            if self.use_sequence_parallel_moe:
++                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
++            return IntermediateTensors({"hidden_states": hidden_states})
++
++        hidden_states = mhc_head(
++            hidden_states,
++            self.hc_head_fn,
++            self.hc_head_scale,
++            self.hc_head_base,
++            hc_mult=self.hc_mult,
++            hc_sinkhorn_iters=self.hc_sinkhorn_iters,
++            norm_eps=self.rms_norm_eps,
++            hc_eps=self.hc_eps,
++        )
++        hidden_states = self.norm(hidden_states)
++        if self.use_sequence_parallel_moe:
++            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
++        if aux_hidden_states:
++            return hidden_states, aux_hidden_states
++        return hidden_states
++
++
++class Ernie5_5MixtureOfExperts(MixtureOfExperts):
++    moe_mlp_layers: list[Ernie5_5MoE]
++
++    def set_moe_parameters(self, layers: Iterable[nn.Module]) -> None:
++        self.num_expert_groups = 1
++        self.moe_layers = []
++        self.moe_mlp_layers = []
++        for layer in layers:
++            if isinstance(layer, Ernie5_5DecoderLayer) and isinstance(layer.mlp, Ernie5_5MoE):
++                self.moe_mlp_layers.append(layer.mlp)
++                self.moe_layers.append(layer.mlp.experts)
++        self.num_moe_layers = len(self.moe_layers)
++        self.extract_moe_parameters(self.moe_mlp_layers[0] if self.moe_mlp_layers else None)
++
++    def extract_moe_parameters(self, example_moe: Ernie5_5MoE | None) -> None:
++        if example_moe is None:
++            self.num_moe_layers = 0
++            self.num_expert_groups = 0
++            self.num_logical_experts = 0
++            self.num_physical_experts = 0
++            self.num_local_physical_experts = 0
++            self.num_routed_experts = 0
++            self.num_shared_experts = 0
++            self.num_redundant_experts = 0
++            return
++        self.num_logical_experts = example_moe.n_logical_experts
++        self.num_physical_experts = example_moe.n_physical_experts
++        self.num_local_physical_experts = example_moe.n_local_physical_experts
++        self.num_routed_experts = example_moe.n_routed_experts
++        self.num_shared_experts = example_moe.n_shared_experts
++        self.num_redundant_experts = example_moe.n_redundant_experts
++
++    def update_physical_experts_metadata(self, num_physical_experts: int, num_local_physical_experts: int) -> None:
++        assert self.num_local_physical_experts == num_local_physical_experts
++        self.num_physical_experts = num_physical_experts
++        self.num_local_physical_experts = num_local_physical_experts
++        self.num_redundant_experts = num_physical_experts - self.num_logical_experts
++        for moe in self.moe_mlp_layers:
++            moe.n_local_physical_experts = num_local_physical_experts
++            moe.n_physical_experts = num_physical_experts
++            moe.n_redundant_experts = self.num_redundant_experts
++            moe.experts.update_expert_map()
++
++
++class Ernie5_5ForCausalLM(nn.Module, SupportsPP, SupportsEagle3, Ernie5_5MixtureOfExperts):
++    packed_modules_mapping = {
++        "gate_up_proj": ["gate_proj", "up_proj"],
++        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
++        "wk_weights_proj": ["wk", "weights_proj"],
++    }
++
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        super().__init__()
++        config = vllm_config.model_config.hf_config
++        self.config = config
++        self.quant_config = vllm_config.quant_config
++        self.model = Ernie5_5Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
++        if get_pp_group().is_last_rank:
++            self.lm_head = Ernie5_5ParallelLMHead(
++                config.vocab_size,
++                config.hidden_size,
++                quant_config=None,
++                prefix=maybe_prefix(prefix, "lm_head"),
++            )
++        else:
++            self.lm_head = PPMissingLayer()
++        self.logits_processor = LogitsProcessor(config.vocab_size)
++        self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
++        self.set_moe_parameters(self.model.layers)
++
++    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
++        return self.model.embed_input_ids(input_ids)
++
++    def forward(
++        self,
++        input_ids: torch.Tensor,
++        positions: torch.Tensor,
++        intermediate_tensors: IntermediateTensors | None = None,
++        inputs_embeds: torch.Tensor | None = None,
++    ) -> torch.Tensor | IntermediateTensors:
++        return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
++
++    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
++        logits = self.logits_processor(self.lm_head, hidden_states)
++        if logits is None:
++            return None
++        if getattr(self.config, "multimax", None) == "lm_head":
++            logits = self.lm_head.multimax(logits)
++        return logits
++
++    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
++        logits = self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
++        if logits is None:
++            return None
++        if getattr(self.config, "multimax", None) == "lm_head":
++            logits = self.lm_head.multimax(logits)
++        return logits
++
++    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
++        return fused_moe_make_expert_params_mapping(
++            self.model,
++            ckpt_gate_proj_name="gate_proj",
++            ckpt_down_proj_name="down_proj",
++            ckpt_up_proj_name="up_proj",
++            num_experts=self.config.n_routed_experts,
++            num_redundant_experts=0,
++        )
++
++    @staticmethod
++    def _rewrite_weight_name(name: str) -> str | None:
++        if name.startswith("model.mtp."):
++            return None
++        if name.startswith("model.mhc_contract."):
++            return "model." + name.removeprefix("model.mhc_contract.")
++        if name.startswith("model.lm_head."):
++            return name.removeprefix("model.")
++        if name == "lm_head.weight":
++            return name
++        if not name.startswith("model."):
++            name = f"model.{name}"
++
++        # Attention renames
++        name = name.replace(".self_attn.core_attention.softmax_offset", ".self_attn.attn_sink")
++        name = name.replace(".self_attn.core_attention.attn_sink", ".self_attn.attn_sink")
++        name = name.replace(".self_attn.core_attention.", ".self_attn.")
++        name = name.replace(".self_attn.q_layernorm.", ".self_attn.q_norm.")
++        name = name.replace(".self_attn.kv_layernorm.", ".self_attn.kv_norm.")
++        name = name.replace(".self_attn.linear_q_down_proj.", ".self_attn.wq_a.")
++        name = name.replace(".self_attn.linear_q_up_proj.", ".self_attn.wq_b.")
++        name = name.replace(".self_attn.linear_kv_proj.", ".self_attn.wkv.")
++        name = name.replace(".self_attn.linear_o_group_proj", ".self_attn.wo_a")
++        if name.endswith(".self_attn.wo_a"):
++            name = name + ".weight"
++        name = name.replace(".self_attn.vha_postmix_", ".self_attn.vha.")
++        name = name.replace(".compressor.linear_wkv.", ".compressor.wkv.")
++        name = name.replace(".compressor.linear_wgate.", ".compressor.wgate.")
++
++        # On HCA layers (linear_o_group_proj mapped to wo_a), checkpoint o_proj -> wo_b.
++        # On DSA layers, o_proj stays o_proj. Detect DSA via layer_idx.
++        parts = name.split(".")
++        if len(parts) > 3 and parts[1] == "layers" and parts[2].isdigit():
++            lyr = int(parts[2])
++            if lyr not in (7, 14, 21, 28, 35, 42):
++                name = name.replace(".self_attn.o_proj.", ".self_attn.wo_b.")
++
++        # MoE renames
++        name = name.replace(".block_sparse_moe.", ".mlp.")
++        name = name.replace(".mlp.e_score_correction_bias", ".mlp.gate.e_score_correction_bias")
++        name = name.replace(".mlp.fc1_latent_proj.", ".mlp.routed_input_transform.fc1_latent_proj.")
++        name = name.replace(".mlp.fc2_latent_proj.", ".mlp.routed_output_transform.fc2_latent_proj.")
++        name = name.replace(".mlp.latent_norm.", ".mlp.routed_output_transform.latent_norm.")
++        if ".experts." in name or ".shared_experts." in name:
++            name = name.replace(".w1.", ".gate_proj.")
++            name = name.replace(".w2.", ".down_proj.")
++            name = name.replace(".w3.", ".up_proj.")
++
++        # mHC renames
++        name = name.replace(".self_attention_hyper_connection.mapping_proj.weight", ".self_attention_hyper_connection.fn")
++        name = name.replace(".mlp_hyper_connection.mapping_proj.weight", ".mlp_hyper_connection.fn")
++        name = name.replace(".self_attention_hyper_connection.bias", ".self_attention_hyper_connection.base")
++        name = name.replace(".mlp_hyper_connection.bias", ".mlp_hyper_connection.base")
++        return name
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        stacked_params_mapping = [
++            ("gate_up_proj", "gate_proj", 0),
++            ("gate_up_proj", "up_proj", 1),
++            ("fused_qkv_a_proj", "q_a_proj", 0),
++            ("fused_qkv_a_proj", "kv_a_proj_with_mqa", 1),
++            ("wk_weights_proj", "wk", 0),
++            ("wk_weights_proj", "weights_proj", 1),
++        ]
++        expert_params_mapping = fused_moe_make_expert_params_mapping(
++            self.model,
++            ckpt_gate_proj_name="gate_proj",
++            ckpt_down_proj_name="down_proj",
++            ckpt_up_proj_name="up_proj",
++            num_experts=self.config.n_routed_experts,
++            num_redundant_experts=self.num_redundant_experts,
++        )
++        params_dict = dict(self.named_parameters())
++        loaded_params: set[str] = set()
++        tp_rank = get_tensor_model_parallel_rank()
++        tp_size = get_tensor_model_parallel_world_size()
++        heads_per_rank = self.config.num_attention_heads // tp_size
++        head_start = tp_rank * heads_per_rank
++
++        for orig_name, loaded_weight in weights:
++            if ".linear_o_group_proj_scale_inv" in orig_name:
++                continue
++            name = self._rewrite_weight_name(orig_name)
++            if name is None:
++                continue
++
++            # mHC alpha_{pre,post,res} -> .scale[0..2]
++            for idx, alpha in enumerate(("pre", "post", "res")):
++                suf = f"_hyper_connection.alpha_{alpha}"
++                if name.endswith(suf):
++                    pname = name[: -len(f".alpha_{alpha}")] + ".scale"
++                    if not is_pp_missing_parameter(pname, self):
++                        params_dict[pname].data[idx : idx + 1].copy_(loaded_weight)
++                        loaded_params.add(pname)
++                    name = None
++                    break
++            if name is None:
++                continue
++
++            # mHC mapping_proj transposed -> [in, out]
++            if name.endswith("_hyper_connection.fn") or name == "model.hc_head_fn":
++                if not is_pp_missing_parameter(name, self):
++                    param = params_dict[name]
++                    if loaded_weight.shape != param.shape and loaded_weight.t().shape == param.shape:
++                        loaded_weight = loaded_weight.t()
++                    param.data.copy_(loaded_weight)
++                    loaded_params.add(name)
++                continue
++
++            # Split router gate.weight [512] + gate.weight_1 [512] -> [1024, 4096]
++            if name.endswith(".mlp.gate.weight") or name.endswith(".mlp.gate.weight_1"):
++                is_second = name.endswith(".weight_1")
++                pname = name[:-2] if is_second else name
++                if not is_pp_missing_parameter(pname, self):
++                    param = params_dict[pname]
++                    rows = loaded_weight.shape[0]
++                    start = rows if is_second else 0
++                    param.data[start : start + rows].copy_(loaded_weight)
++                    loaded_params.add(pname)
++                continue
++
++            # attn_sink sharded across TP
++            if name.endswith(".attn_sink"):
++                if not is_pp_missing_parameter(name, self):
++                    param = params_dict[name]
++                    narrow_weight = loaded_weight.narrow(0, head_start, heads_per_rank)
++                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
++                    weight_loader(param, narrow_weight)
++                    loaded_params.add(name)
++                continue
++
++            # Stacked linear projections (skip experts & attn.gate_proj!)
++            for param_name, weight_name, shard_id in stacked_params_mapping:
++                if weight_name not in name:
++                    continue
++                if ".mlp.experts." in name:
++                    continue
++                if ".self_attn.gate_proj." in name:
++                    continue
++                name_mapped = name.replace(weight_name, param_name)
++                if name_mapped not in params_dict:
++                    continue
++                if is_pp_missing_parameter(name_mapped, self):
++                    continue
++                param = params_dict[name_mapped]
++                param.weight_loader(param, loaded_weight, shard_id)
++                loaded_params.add(name_mapped)
++                break
++            else:
++                is_expert_weight = False
++                for param_name, weight_name, expert_id, shard_id in expert_params_mapping:
++                    if weight_name not in name:
++                        continue
++                    is_expert_weight = True
++                    name_mapped = name.replace(weight_name, param_name)
++                    if is_pp_missing_parameter(name_mapped, self):
++                        continue
++                    param = params_dict[name_mapped]
++                    weight_loader = typing.cast(Callable[..., bool], param.weight_loader)
++                    if weight_loader(
++                        param,
++                        loaded_weight,
++                        name_mapped,
++                        shard_id=shard_id,
++                        expert_id=expert_id,
++                        return_success=True,
++                    ):
++                        loaded_params.add(name_mapped)
++                        break
++                if is_expert_weight:
++                    continue
++
++                if name not in params_dict:
++                    continue
++                if is_pp_missing_parameter(name, self):
++                    continue
++                param = params_dict[name]
++                weight_loader = getattr(param, "weight_loader", default_weight_loader)
++                shard_id = getattr(loaded_weight, "shard_id", None)
++                try:
++                    if shard_id is not None:
++                        weight_loader(param, loaded_weight, shard_id)
++                    else:
++                        weight_loader(param, loaded_weight)
++                except Exception as exc:
++                    raise RuntimeError(
++                        f"Failed loading orig={orig_name!r} -> {name!r}: "
++                        f"loaded={tuple(loaded_weight.shape)}/{loaded_weight.dtype} "
++                        f"param={tuple(param.shape)}/{param.dtype}"
++                    ) from exc
++                loaded_params.add(name)
++
++        missing = [k for k in params_dict if k not in loaded_params]
++        if missing and get_tensor_model_parallel_rank() == 0:
++            print(f"[Ernie5_5 load_weights] MISSING ({len(missing)}): {missing[:30]}", flush=True)
++        return loaded_params
+diff --git a/vllm_ascend/models/ernie5_5/moe.py b/vllm_ascend/models/ernie5_5/moe.py
+new file mode 100644
+index 0000000..1d905c1
+--- /dev/null
++++ b/vllm_ascend/models/ernie5_5/moe.py
+@@ -0,0 +1,228 @@
++# SPDX-License-Identifier: Apache-2.0
++import torch
++from torch import nn
++from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
++from vllm.model_executor.layers.activation import SituAndMul
++from vllm.model_executor.layers.fused_moe import FusedMoEFactory
++from vllm.model_executor.layers.layernorm import RMSNorm
++from vllm.model_executor.layers.linear import (
++    ColumnParallelLinear,
++    MergedColumnParallelLinear,
++    ReplicatedLinear,
++    RowParallelLinear,
++)
++from vllm.model_executor.layers.quantization import QuantizationConfig
++from vllm_ascend.ascend_config import get_ascend_config
++
++
++class Ernie5_5MLP(nn.Module):
++    """Dense / shared MLP using SituGLU (`SituAndMul(beta=4.0, linear_beta=25.0)`)."""
++
++    def __init__(
++        self,
++        hidden_size: int,
++        intermediate_size: int,
++        beta: float = 4.0,
++        linear_beta: float | None = 25.0,
++        quant_config: QuantizationConfig | None = None,
++        reduce_results: bool = True,
++        is_sequence_parallel: bool = False,
++        prefix: str = "",
++    ) -> None:
++        super().__init__()
++        self.gate_up_proj = MergedColumnParallelLinear(
++            hidden_size,
++            [intermediate_size] * 2,
++            bias=False,
++            quant_config=quant_config,
++            disable_tp=is_sequence_parallel,
++            prefix=f"{prefix}.gate_up_proj",
++        )
++        self.down_proj = RowParallelLinear(
++            intermediate_size,
++            hidden_size,
++            bias=False,
++            quant_config=quant_config,
++            reduce_results=reduce_results,
++            disable_tp=is_sequence_parallel,
++            prefix=f"{prefix}.down_proj",
++        )
++        self.act_fn = SituAndMul(beta=beta, linear_beta=linear_beta)
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        gate_up, _ = self.gate_up_proj(x)
++        x = self.act_fn(gate_up)
++        x, _ = self.down_proj(x)
++        return x
++
++
++class Ernie5_5RoutedInputTransform(nn.Module):
++    def __init__(
++        self,
++        hidden_size: int,
++        moe_latent_size: int,
++        quant_config: QuantizationConfig | None = None,
++        prefix: str = "",
++    ) -> None:
++        super().__init__()
++        self.fc1_latent_proj = ReplicatedLinear(
++            hidden_size,
++            moe_latent_size,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.fc1_latent_proj",
++            return_bias=False,
++        )
++
++    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        return self.fc1_latent_proj(hidden_states)
++
++
++class Ernie5_5RoutedOutputTransform(nn.Module):
++    def __init__(
++        self,
++        moe_latent_size: int,
++        hidden_size: int,
++        rms_norm_eps: float,
++        quant_config: QuantizationConfig | None = None,
++        prefix: str = "",
++    ) -> None:
++        super().__init__()
++        self.latent_norm = RMSNorm(moe_latent_size, eps=rms_norm_eps)
++        self.fc2_latent_proj = ReplicatedLinear(
++            moe_latent_size,
++            hidden_size,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.fc2_latent_proj",
++            return_bias=False,
++        )
++
++    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        return self.fc2_latent_proj(self.latent_norm(hidden_states))
++
++
++class Ernie5_5MoE(nn.Module):
++    """ERNIE 5.5 Latent MoE with split-sigmoid-sum gate and per-expert scaling."""
++
++    def __init__(
++        self,
++        config,
++        parallel_config,
++        quant_config: QuantizationConfig | None = None,
++        prefix: str = "",
++    ) -> None:
++        super().__init__()
++        self.tp_size = get_tensor_model_parallel_world_size()
++        self.ep_group = get_ep_group().device_group
++        self.ep_rank = get_ep_group().rank_in_group
++        self.ep_size = self.ep_group.size()
++        self.n_routed_experts = config.n_routed_experts
++        self.n_shared_experts = config.n_shared_experts
++        self.top_k = config.num_experts_per_tok
++        self.norm_topk_prob = config.norm_topk_prob
++        self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
++
++        self.gate = ReplicatedLinear(
++            config.hidden_size,
++            2 * config.n_routed_experts,
++            bias=False,
++            quant_config=None,
++            prefix=f"{prefix}.gate",
++            params_dtype=torch.float32,
++        )
++        self.gate.e_score_correction_bias = nn.Parameter(
++            torch.empty(config.n_routed_experts, dtype=torch.float32)
++        )
++        self.gate.routed_scaling_factor_param = nn.Parameter(
++            torch.ones(config.n_routed_experts, dtype=torch.float32)
++        )
++
++        self.shared_experts = (
++            Ernie5_5MLP(
++                hidden_size=config.hidden_size,
++                intermediate_size=config.moe_intermediate_size * config.n_shared_experts,
++                beta=config.activation_situ_beta,
++                linear_beta=config.activation_situ_linear_beta,
++                quant_config=quant_config,
++                reduce_results=False,
++                is_sequence_parallel=get_ascend_config().enable_shared_expert_dp,
++                prefix=f"{prefix}.shared_experts",
++            )
++            if config.n_shared_experts
++            else None
++        )
++
++        self.routed_input_transform = Ernie5_5RoutedInputTransform(
++            config.hidden_size,
++            config.moe_latent_size,
++            quant_config=quant_config,
++            prefix=prefix,
++        )
++        self.routed_output_transform = Ernie5_5RoutedOutputTransform(
++            config.moe_latent_size,
++            config.hidden_size,
++            config.rms_norm_eps,
++            quant_config=quant_config,
++            prefix=prefix,
++        )
++
++        eplb_config = parallel_config.eplb_config
++        self.n_redundant_experts = eplb_config.num_redundant_experts
++        self.experts = FusedMoEFactory(
++            shared_experts=self.shared_experts,
++            gate=self.gate,
++            num_experts=config.n_routed_experts,
++            top_k=config.num_experts_per_tok,
++            hidden_size=config.moe_latent_size,
++            intermediate_size=config.moe_intermediate_size,
++            renormalize=config.norm_topk_prob,
++            quant_config=quant_config,
++            prefix=f"{prefix}.experts",
++            custom_routing_function=self._route_tokens,
++            routed_scaling_factor=1.0,
++            activation=config.hidden_act,
++            activation_situ_beta=config.activation_situ_beta,
++            activation_situ_linear_beta=config.activation_situ_linear_beta,
++            e_score_correction_bias=self.gate.e_score_correction_bias,
++            routed_input_transform=self.routed_input_transform,
++            routed_output_transform=self.routed_output_transform,
++            enable_eplb=parallel_config.enable_eplb,
++            num_redundant_experts=self.n_redundant_experts,
++            is_sequence_parallel=self.is_sequence_parallel,
++        )
++        moe_config = self.experts.moe_config
++        self.n_logical_experts = moe_config.num_logical_experts
++        self.n_physical_experts = moe_config.num_experts
++        self.n_local_physical_experts = moe_config.num_local_experts
++
++    def _route_tokens(
++        self,
++        hidden_states: torch.Tensor,
++        gating_output: torch.Tensor,
++        topk: int,
++        renormalize: bool,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        split = gating_output.float().view(gating_output.shape[0], 2, self.n_routed_experts)
++        scores = torch.sigmoid(split).sum(dim=1)
++        scores_for_choice = scores + self.gate.e_score_correction_bias.unsqueeze(0)
++        _, topk_ids = torch.topk(scores_for_choice, k=topk, dim=-1, sorted=False)
++        topk_weights = scores.gather(1, topk_ids)
++        if renormalize:
++            topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
++        topk_weights = topk_weights * self.gate.routed_scaling_factor_param[topk_ids]
++        return topk_weights.to(torch.float32), topk_ids.to(torch.int32)
++
++    def forward(
++        self,
++        hidden_states: torch.Tensor,
++        hidden_states_fp32: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        num_tokens, hidden_dim = hidden_states.shape
++        hidden_states = hidden_states.view(-1, hidden_dim)
++        router_input = (
++            hidden_states.float() if hidden_states_fp32 is None else hidden_states_fp32.view(-1, hidden_dim).float()
++        )
++        router_logits = torch.nn.functional.linear(router_input, self.gate.weight)
++        out = self.experts(hidden_states=hidden_states, router_logits=router_logits)
++        return out.view(num_tokens, hidden_dim)
+diff --git a/vllm_ascend/models/ernie5_5/parser.py b/vllm_ascend/models/ernie5_5/parser.py
+new file mode 100644
+index 0000000..31a3a14
+--- /dev/null
++++ b/vllm_ascend/models/ernie5_5/parser.py
+@@ -0,0 +1,301 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Ported from baidu/vLLM-ERNIE: src/vllm_ernie/models/ernie5_5/parser.py
++"""ERNIE 5 parser for reasoning and tool calls.
++
++The chat template ends the generation prompt with ``<ernie:think>`` (thinking
++on, the default) or ``<ernie:think></ernie:think>`` (thinking off), so the
++model output is::
++
++    reasoning</ernie:think>content
++    <ernie:tool_call>
++    <invoke name="get_weather"><parameter name="city">Paris</parameter></invoke>
++    <invoke name="get_time"><parameter name="tz">CET</parameter></invoke>
++    </ernie:tool_call>
++
++The tool-call body is a list of ``<invoke>`` elements. For parameter
++values, ``null``/``none``/``nil`` become null, ``yes``/``on``/``no``/``off`` are
++booleans, local ``$ref`` is resolved, and the rest is coerced by the tool schema.
++"""
++
++from __future__ import annotations
++
++import functools
++import json
++from collections.abc import Sequence
++from dataclasses import replace
++from typing import TYPE_CHECKING, Any
++
++from vllm.entrypoints.generate.base.protocol import ExtractedToolCallInformation
++from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionToolsParam
++from vllm.parser.engine.adapters import make_adapters
++from vllm.parser.engine.parser_engine import ParserEngine
++from vllm.parser.engine.parser_engine_config import ParserEngineConfig, ParserState
++from vllm.parser.minimax_m2 import (
++    _PARAM_RE,
++    _PARTIAL_PARAM_RE,
++    _minimax_m2_arg_converter,
++    minimax_m2_config,
++)
++
++try:
++    from vllm.parser.minimax_m2 import (
++        _minimax_m2_arg_value_extender,
++        _minimax_m2_parse_args,
++    )
++except ImportError:
++    _minimax_m2_arg_value_extender = None
++    _minimax_m2_parse_args = None
++from vllm.tool_parsers.utils import (
++    coerce_to_schema_type,
++    extract_types_from_schema,
++    iter_response_function_tool_info,
++)
++
++if TYPE_CHECKING:
++    from vllm.entrypoints.openai.chat_completion.protocol import (
++        ChatCompletionRequest,
++    )
++    from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
++    from vllm.tokenizers import TokenizerLike
++    from vllm.tool_parsers.abstract_tool_parser import Tool
++
++THINK_START = "<ernie:think>"
++THINK_END = "</ernie:think>"
++TOOL_CALL_START = "<ernie:tool_call>"
++TOOL_CALL_END = "</ernie:tool_call>"
++TURN_BOUNDARIES = frozenset(("<|ernie:im_start|>", "<|ernie:im_end|>"))
++_THINKING_OFF = (False, "false", "False")
++_THINKING_MODE_OFF = ("close", "false")
++_NULL_WORDS = ("null", "none", "nil")
++_BOOL_WORDS = {"yes": True, "on": True, "no": False, "off": False}
++_BOOL_TYPES = frozenset(("boolean", "bool"))
++_COMBINATORS = ("anyOf", "oneOf", "allOf")
++
++
++def _lookup_pointer(root: Any, ref: str) -> Any:
++    node = root
++    for part in ref[1:].split("/")[1:]:
++        part = part.replace("~1", "/").replace("~0", "~")
++        if isinstance(node, dict):
++            node = node.get(part)
++        elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
++            node = node[int(part)]
++        else:
++            return None
++    return node
++
++
++def _resolve_refs(schema: Any, root: Any, seen: tuple[str, ...] = ()) -> Any:
++    """Inline local ``$ref`` on the node and its anyOf/oneOf/allOf branches."""
++    if not isinstance(schema, dict):
++        return schema
++    ref = schema.get("$ref")
++    if isinstance(ref, str) and ref.startswith("#") and ref not in seen:
++        target = _lookup_pointer(root, ref)
++        if isinstance(target, dict):
++            siblings = {k: v for k, v in schema.items() if k != "$ref"}
++            return _resolve_refs({**target, **siblings}, root, (*seen, ref))
++    resolved = dict(schema)
++    for keyword in _COMBINATORS:
++        if isinstance(schema.get(keyword), list):
++            resolved[keyword] = [_resolve_refs(b, root, seen) for b in schema[keyword]]
++    return resolved
++
++
++def _find_tool_parameters(tools: list[Tool] | None, name: str) -> dict[str, Any]:
++    """Full parameters schema of tool ``name``, so ``$defs`` stay reachable."""
++    for tool in tools or ():
++        if isinstance(tool, ChatCompletionToolsParam):
++            infos = [(tool.function.name, tool.function.parameters)]
++        else:
++            infos = iter_response_function_tool_info(tool)
++        for tool_name, params in infos:
++            if tool_name == name:
++                return params or {}
++    return {}
++
++
++def _has_ref(schema: Any) -> bool:
++    if not isinstance(schema, dict):
++        return False
++    return "$ref" in schema or any(
++        _has_ref(branch)
++        for keyword in _COMBINATORS
++        if isinstance(schema.get(keyword), list)
++        for branch in schema[keyword]
++    )
++
++
++def _schema_properties(schema: Any) -> dict[str, Any]:
++    """Top-level properties, merged from anyOf/oneOf/allOf when absent."""
++    if not isinstance(schema, dict):
++        return {}
++    properties = schema.get("properties")
++    if isinstance(properties, dict):
++        return properties
++    merged: dict[str, Any] = {}
++    for keyword in _COMBINATORS:
++        if isinstance(schema.get(keyword), list):
++            for branch in schema[keyword]:
++                for key, value in _schema_properties(branch).items():
++                    merged.setdefault(key, value)
++    return merged
++
++
++def coerce_param(value: str, schema: Any) -> Any:
++    """Convert a raw ``<parameter>`` value using the tool schema."""
++    if value.lower() in _NULL_WORDS:
++        return None
++    types = extract_types_from_schema(schema)
++    coerced = coerce_to_schema_type(value, types)
++    if coerced is value and _BOOL_TYPES & {t.lower() for t in types}:
++        return _BOOL_WORDS.get(value.strip().lower(), value)
++    return coerced
++
++
++def _ernie5_arg_converter(raw_args: str, partial: bool) -> str:
++    args_json = _minimax_m2_arg_converter(raw_args, partial)
++    if not partial:
++        return args_json
++    # Hold back an open value that may still become null, so a streamed
++    # string prefix never has to turn into ``null``.
++    match = _PARTIAL_PARAM_RE.search(_PARAM_RE.sub("", raw_args))
++    if match is None:
++        return args_json
++    value = match.group("value").lower()
++    if not any(word.startswith(value) for word in _NULL_WORDS):
++        return args_json
++    name = (
++        match.group("dq_name")
++        or match.group("sq_name")
++        or match.group("bare_name")
++        or ""
++    ).strip()
++    params = json.loads(args_json)
++    params.pop(name, None)
++    return json.dumps(params, ensure_ascii=False)
++
++
++def _ernie5_arg_value_extender(raw_args: str):
++    # Do not fast-append an open parameter while _ernie5_arg_converter is
++    # holding it back (empty or prefix of null/none/nil), otherwise its tokens
++    # are appended onto the previous parameter in streamed_json.
++    _, match = _minimax_m2_parse_args(raw_args, partial=True)
++    if match is not None:
++        value = match.group("value").lower()
++        if any(word.startswith(value) for word in _NULL_WORDS):
++            return None
++    return _minimax_m2_arg_value_extender(raw_args)
++
++
++@functools.cache
++def ernie5_config(thinking: bool = True) -> ParserEngineConfig:
++    base = minimax_m2_config()
++    tokens = {
++        "THINK_START": THINK_START,
++        "THINK_END": THINK_END,
++        "TOOL_START": TOOL_CALL_START,
++        "TOOL_END": TOOL_CALL_END,
++    }
++    return replace(
++        base,
++        name="ernie5",
++        initial_state=ParserState.REASONING if thinking else ParserState.CONTENT,
++        wait_for_reasoning=thinking,
++        terminals={**base.terminals, **tokens},
++        token_id_terminals={**base.token_id_terminals, **tokens},
++        turn_boundary_tokens=TURN_BOUNDARIES,
++        arg_converter=_ernie5_arg_converter,
++        **({"arg_value_extender": _ernie5_arg_value_extender} if _minimax_m2_arg_value_extender is not None else {}),
++    )
++
++
++def is_thinking_enabled(chat_template_kwargs: dict | None) -> bool:
++    """Mirror the ERNIE 5 chat template's thinking switch."""
++    kwargs = chat_template_kwargs or {}
++    options = kwargs.get("options") or {}
++    return (
++        kwargs.get("enable_thinking", True) not in _THINKING_OFF
++        and options.get("thinking_mode") not in _THINKING_MODE_OFF
++    )
++
++
++class Ernie5Parser(ParserEngine):
++    """ERNIE 5 parser backed by the XML parser engine."""
++
++    def __init__(
++        self,
++        tokenizer: TokenizerLike,
++        tools: list[Tool] | None = None,
++        **kwargs,
++    ) -> None:
++        self.thinking_enabled = is_thinking_enabled(kwargs.get("chat_template_kwargs"))
++        kwargs.setdefault("parser_engine_config", ernie5_config(self.thinking_enabled))
++        super().__init__(tokenizer, tools, **kwargs)
++
++    def extract_reasoning(
++        self,
++        model_output: str,
++        request: ChatCompletionRequest | ResponsesRequest,
++    ) -> tuple[str | None, str | None]:
++        if not self.thinking_enabled:
++            return None, model_output
++        return super().extract_reasoning(model_output, request)
++
++    def _single_pass_parse(
++        self,
++        text: str,
++        token_ids: Sequence[int],
++        initial_state: ParserState | None = None,
++    ) -> tuple[str | None, str | None, ExtractedToolCallInformation]:
++        reasoning, content, tool_call_info = super()._single_pass_parse(
++            text, token_ids, initial_state=initial_state
++        )
++        # Keep text after </ernie:tool_call>, matching streaming.
++        if not self._deferred_content:
++            return reasoning, content, tool_call_info
++        trailing = self._deferred_content
++        self._deferred_content = ""
++        content = self._strip_content_whitespace(
++            (content or "") + trailing, tool_call_info.tools_called
++        )
++        return (
++            reasoning,
++            content,
++            ExtractedToolCallInformation(
++                tools_called=tool_call_info.tools_called,
++                tool_calls=tool_call_info.tool_calls,
++                content=content,
++            ),
++        )
++
++    def _fix_arg_types(self, args_json: str, func_name: str) -> str:
++        if not func_name:
++            return args_json
++        try:
++            args = json.loads(args_json)
++        except ValueError:
++            return args_json
++        if not isinstance(args, dict):
++            return args_json
++        root = _find_tool_parameters(self._tools, func_name)
++        properties = _schema_properties(root)
++        for key, value in args.items():
++            if isinstance(value, str):
++                schema = _resolve_refs(properties.get(key), root)
++                args[key] = coerce_param(value, schema)
++        return json.dumps(args, ensure_ascii=False)
++
++    @staticmethod
++    def _streamable_string_keys(properties: dict) -> set[str] | None:
++        keys = ParserEngine._streamable_string_keys(properties)
++        if keys is None:
++            return None
++        return {key for key in keys if not _has_ref(properties[key])}
++
++
++(
++    Ernie5ParserReasoningAdapter,
++    Ernie5ParserToolAdapter,
++) = make_adapters(Ernie5Parser)
+diff --git a/vllm_ascend/models/ernie5_5/renderer.py b/vllm_ascend/models/ernie5_5/renderer.py
+new file mode 100644
+index 0000000..4f71552
+--- /dev/null
++++ b/vllm_ascend/models/ernie5_5/renderer.py
+@@ -0,0 +1,183 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Ported from baidu/vLLM-ERNIE: src/vllm_ernie/models/ernie5_5/renderer.py
++"""ERNIE 5.5 chat renderer.
++
++Newer ERNIE 5.5 checkpoints ship a Python chat protocol (``ErnieChatTokenizer``
++with ``render_chat`` / ``encode_segments``) instead of a Jinja template.
++Rendering to text and re-tokenizing would turn marker strings quoted in user or
++tool text into control tokens, so such prompts are encoded segment by segment:
++only renderer-emitted markers become added-token ids.
++
++The Python protocol is used even when the checkpoint also ships
++``chat_template.jinja``. An explicit ``--chat-template`` (or a trusted request
++``chat_template``) renders that Jinja through ``HfRenderer`` and HF's own
++``apply_chat_template``, since ``ErnieChatTokenizer`` rejects template overrides.
++"""
++
++import functools
++import inspect
++from types import MethodType
++from typing import Any
++
++from transformers.tokenization_utils_base import PreTrainedTokenizerBase
++
++from vllm.logger import init_logger
++from vllm.renderers.chat_utils import (
++    ChatCompletionMessageParam,
++    ConversationMessage,
++    parse_chat_messages,
++    parse_chat_messages_async,
++)
++from vllm.renderers.hf import HfRenderer
++from vllm.renderers.inputs import DictPrompt
++from vllm.renderers.inputs.preprocess import parse_dec_only_prompt
++from vllm.renderers.params import ChatParams
++from vllm.utils.async_utils import make_async
++
++logger = init_logger(__name__)
++
++# Passed by vLLM to every HF chat template, not chat protocol options.
++_SERVING_KWARGS = frozenset({"chat_template", "return_dict", "tokenize", "documents"})
++
++
++def uses_python_chat(tokenizer: Any, chat_template: str | None) -> bool:
++    """Whether to render with the tokenizer's Python chat protocol.
++
++    A template shipped with the tokenizer does not count; only an explicit
++    ``chat_template`` selects Jinja.
++    """
++    return (
++        chat_template is None
++        and callable(getattr(tokenizer, "render_chat", None))
++        and callable(getattr(tokenizer, "encode_segments", None))
++    )
++
++
++@functools.cache
++def _accepted_kwargs(tokenizer_cls: type) -> frozenset[str] | None:
++    """Keyword names accepted by the protocol's ``render_chat``.
++
++    ``ErnieChatTokenizer.render_chat`` forwards ``**kwargs`` to the
++    module-level ``render_chat`` of its remote-code module, whose signature is
++    explicit. ``None`` means the accepted names are unknown.
++    """
++    module = inspect.getmodule(tokenizer_cls.render_chat)
++    for fn in (getattr(module, "render_chat", None), tokenizer_cls.render_chat):
++        if not callable(fn):
++            continue
++        try:
++            params = inspect.signature(fn).parameters.values()
++        except (TypeError, ValueError):
++            continue
++        if any(p.kind is p.VAR_KEYWORD for p in params):
++            continue
++        return frozenset(
++            p.name
++            for p in params
++            if p.kind in (p.KEYWORD_ONLY, p.POSITIONAL_OR_KEYWORD)
++        )
++    return None
++
++
++def render_chat_kwargs(tokenizer: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
++    """Drop the kwargs ``render_chat`` would reject.
++
++    Jinja silently ignores variables a template never reads; the Python
++    renderer raises instead. ``None`` values are dropped too, so that vLLM's
++    request defaults (e.g. ``reasoning_effort=None``) keep the protocol's own
++    defaults.
++    """
++    accepted = _accepted_kwargs(type(tokenizer))
++    kept: dict[str, Any] = {}
++    for key, value in kwargs.items():
++        if key == "tools" or value is None or key in _SERVING_KWARGS:
++            continue
++        if accepted is not None and key not in accepted:
++            logger.warning_once(
++                "Ignoring chat_template_kwargs[%r]: not accepted by %s.render_chat",
++                key,
++                type(tokenizer).__name__,
++            )
++            continue
++        kept[key] = value
++    return kept
++
++
++class Ernie5_5Renderer(HfRenderer):
++    """``HfRenderer`` that renders the ERNIE Python chat protocol to ids."""
++
++    def __init__(self, config, tokenizer) -> None:
++        super().__init__(config, tokenizer)
++        self._render_ids_async = make_async(self._render_ids, executor=self._executor)
++        if uses_python_chat(self.tokenizer, None):
++            # The HfRenderer path is only reached with an explicit template.
++            self.tokenizer.apply_chat_template = MethodType(
++                PreTrainedTokenizerBase.apply_chat_template, self.tokenizer
++            )
++
++    def _render_ids(
++        self,
++        conversation: list[ConversationMessage],
++        params: ChatParams,
++    ) -> list[int]:
++        tokenizer = self.get_tokenizer()
++        kwargs = params.chat_template_kwargs
++        try:
++            rendered = tokenizer.render_chat(
++                conversation,
++                tools=kwargs.get("tools"),
++                **render_chat_kwargs(tokenizer, kwargs),
++            )
++            return list(tokenizer.encode_segments(rendered.segments))
++        except ValueError:
++            raise
++        except (TypeError, KeyError) as e:
++            # Malformed request content; surface as a request error.
++            raise ValueError(str(e)) from e
++
++    def _to_prompt(self, token_ids: list[int], mm_data, mm_uuids) -> DictPrompt:
++        prompt = parse_dec_only_prompt(token_ids)
++        if mm_data is not None:
++            prompt["multi_modal_data"] = mm_data
++        if mm_uuids is not None:
++            prompt["multi_modal_uuids"] = mm_uuids
++        return prompt
++
++    def render_messages(
++        self,
++        messages: list[ChatCompletionMessageParam],
++        params: ChatParams,
++    ) -> tuple[list[ConversationMessage], DictPrompt]:
++        if not uses_python_chat(self.tokenizer, params.chat_template):
++            return super().render_messages(messages, params)
++
++        conversation, mm_data, mm_uuids = parse_chat_messages(
++            messages,
++            self.model_config,
++            content_format="openai",
++            media_io_kwargs=params.media_io_kwargs,
++            mm_processor_kwargs=params.mm_processor_kwargs,
++        )
++        token_ids = self._render_ids(conversation, params)
++        return conversation, self._to_prompt(token_ids, mm_data, mm_uuids)
++
++    async def render_messages_async(
++        self,
++        messages: list[ChatCompletionMessageParam],
++        params: ChatParams,
++    ) -> tuple[list[ConversationMessage], DictPrompt]:
++        if not uses_python_chat(self.tokenizer, params.chat_template):
++            return await super().render_messages_async(messages, params)
++
++        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
++            messages,
++            self.model_config,
++            content_format="openai",
++            media_io_kwargs=params.media_io_kwargs,
++            mm_processor_kwargs=params.mm_processor_kwargs,
++        )
++        token_ids = await self._render_with_timeout(
++            self._render_ids_async(conversation, params)
++        )
++        return conversation, self._to_prompt(token_ids, mm_data, mm_uuids)
+diff --git a/vllm_ascend/models/ernie5_5/tool_parser.py b/vllm_ascend/models/ernie5_5/tool_parser.py
+new file mode 100644
+index 0000000..7441b1b
+--- /dev/null
++++ b/vllm_ascend/models/ernie5_5/tool_parser.py
+@@ -0,0 +1,146 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Ported from baidu/vLLM-ERNIE: src/vllm_ernie/models/ernie5_5/tool_parser.py
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING, Any
++
++from xgrammar import StructuralTag
++from xgrammar.structural_tag import (
++    ConstStringFormat,
++    JSONSchemaFormat,
++    SequenceFormat,
++    TagFormat,
++    TagsWithSeparatorFormat,
++    TokenFormat,
++    TriggeredTagsFormat,
++)
++
++from vllm.tool_parsers.structural_tag_registry import register_vllm_structural_tag
++from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
++
++from .parser import (
++    TOOL_CALL_END,
++    TOOL_CALL_START,
++    Ernie5ParserToolAdapter,
++)
++
++if TYPE_CHECKING:
++    from xgrammar.openai_tool_call_schema import BuiltinToolParam, FunctionToolParam
++
++    from vllm.entrypoints.openai.chat_completion.protocol import (
++        ChatCompletionRequest,
++    )
++    from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
++    from vllm.tool_parsers.structural_tag_registry import SimplifiedToolChoice
++
++_EMPTY_PARAMETERS = {"type": "object", "properties": {}}
++
++
++@register_vllm_structural_tag("ernie5")
++def get_ernie5_structural_tag(
++    tools: list[FunctionToolParam],
++    builtin_tools: list[BuiltinToolParam],
++    tool_choice: SimplifiedToolChoice,
++    reasoning: bool,
++    token_suffix: str = "",
++) -> StructuralTag:
++    """Build the ``<ernie:tool_call>`` structural tag.
++
++    Uses ``<invoke>`` elements with no newline after ``">``, and the argument
++    schema is always pinned regardless of ``strict``.
++
++    Args:
++        tools: Normalized function tools the model may call.
++        builtin_tools: Unused; ERNIE 5 has no builtin tools.
++        tool_choice: Simplified tool choice.
++        reasoning: Unused; the reasoning parser owns the think section.
++        token_suffix: Unused.
++
++    """
++    del builtin_tools, reasoning, token_suffix
++
++    invokes = TagsWithSeparatorFormat(
++        tags=[
++            TagFormat(
++                begin=f'<invoke name="{tool.function.name}">',
++                content=JSONSchemaFormat(
++                    json_schema=tool.function.parameters or _EMPTY_PARAMETERS,
++                    style="minimax_xml",
++                ),
++                end="</invoke>\n",
++            )
++            for tool in tools
++        ],
++        separator="",
++        at_least_one=True,
++    )
++    if tool_choice == "auto":
++        body: Any = TriggeredTagsFormat(
++            triggers=[TOOL_CALL_START],
++            tags=[
++                TagFormat(
++                    begin=TOOL_CALL_START + "\n", content=invokes, end=TOOL_CALL_END
++                )
++            ],
++        )
++    else:
++        body = SequenceFormat(
++            elements=[
++                ConstStringFormat(value=TOOL_CALL_START + "\n"),
++                invokes,
++                ConstStringFormat(value=TOOL_CALL_END),
++            ]
++        )
++    return StructuralTag(format=body)
++
++
++class Ernie5ToolParser(Ernie5ParserToolAdapter):  # type: ignore[valid-type, misc]
++    supports_required_and_named = False
++    structural_tag_model = "ernie5"
++
++    def get_structural_tag(
++        self,
++        request: ChatCompletionRequest | ResponsesRequest,
++        *,
++        reasoning: bool = False,
++        strict_level: ToolStrictLevel = ToolStrictLevel.AUTO,
++    ) -> StructuralTag | None:
++        tag = super().get_structural_tag(
++            request, reasoning=reasoning, strict_level=strict_level
++        )
++        if tag is None:
++            return tag
++        if getattr(request, "parallel_tool_calls", True) is False:
++            # parallel_tool_calls=false allows a single invoke.
++            fmt = tag.format
++            invokes = (
++                fmt.tags[0].content
++                if isinstance(fmt, TriggeredTagsFormat)
++                else fmt.elements[1]  # type: ignore[union-attr]
++            )
++            invokes.stop_after_first = True
++        self._force_marker_tokens(tag)
++        return tag
++
++    def _force_marker_tokens(self, tag: StructuralTag) -> None:
++        """Match the forced ``<ernie:tool_call>`` markers by token id.
++
++        As text, xgrammar also accepts the markers spelled with ordinary
++        tokens, which the model then emits under required/named; the
++        streaming parser reads only the control ids and leaks that text as
++        content. Ids are resolved here because vLLM validates the tag
++        without a tokenizer.
++        """
++        fmt = tag.format
++        start_id = self.vocab.get(TOOL_CALL_START)
++        end_id = self.vocab.get(TOOL_CALL_END)
++        if not isinstance(fmt, SequenceFormat) or start_id is None or end_id is None:
++            return
++        fmt.elements = [
++            TokenFormat(token=start_id),
++            ConstStringFormat(value="\n"),
++            fmt.elements[1],
++            TokenFormat(token=end_id),
++        ]
+diff --git a/vllm_ascend/models/ernie5_5/vha.py b/vllm_ascend/models/ernie5_5/vha.py
+new file mode 100644
+index 0000000..e248ecd
+--- /dev/null
++++ b/vllm_ascend/models/ernie5_5/vha.py
+@@ -0,0 +1,62 @@
++# SPDX-License-Identifier: Apache-2.0
++"""VHA head post-mixing operator for ERNIE-5.5 on Ascend NPU."""
++
++from __future__ import annotations
++
++import torch
++import torch.nn as nn
++from vllm.distributed import (
++    get_tensor_model_parallel_rank,
++    get_tensor_model_parallel_world_size,
++    tensor_model_parallel_all_reduce,
++)
++from vllm.model_executor.utils import set_weight_attrs
++
++
++class VHAPostMix(nn.Module):
++    """Global head mixing ``o[h] <- o[h] + sum_g (V[h] . U[g]) * o[g]`` (``M = I + V @ U^T``)."""
++
++    def __init__(
++        self,
++        num_heads: int = 64,
++        rank: int = 16,
++        group_size: int | None = None,
++        params_dtype: torch.dtype | None = None,
++    ) -> None:
++        super().__init__()
++        if group_size is not None:
++            rank = group_size
++        self.total_num_heads = num_heads
++        self.rank = rank
++        self.tp_size = get_tensor_model_parallel_world_size()
++        self.tp_rank = get_tensor_model_parallel_rank()
++        assert num_heads % self.tp_size == 0
++        self.num_local_heads = num_heads // self.tp_size
++        self.head_start = self.tp_rank * self.num_local_heads
++
++        dtype = params_dtype or torch.get_default_dtype()
++        self.U = nn.Parameter(torch.zeros(self.num_local_heads, rank, dtype=dtype), requires_grad=False)
++        self.V = nn.Parameter(torch.zeros(self.num_local_heads, rank, dtype=dtype), requires_grad=False)
++        for param in (self.U, self.V):
++            set_weight_attrs(param, {"weight_loader": self.weight_loader})
++
++    def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
++        if loaded_weight.shape == param.shape:
++            param.data.copy_(loaded_weight)
++        else:
++            assert loaded_weight.shape == (self.total_num_heads, self.rank), (
++                f"VHAPostMix shape mismatch: {param.shape} vs {loaded_weight.shape}"
++            )
++            param.data.copy_(loaded_weight[self.head_start : self.head_start + self.num_local_heads])
++
++    def forward(self, o: torch.Tensor) -> torch.Tensor:
++        # o: [num_tokens, num_local_heads, head_dim]
++        if o.shape[0] == 0:
++            return o
++        o_fp32 = o.float()
++        # [rank, num_local_heads] @ [num_tokens, num_local_heads, head_dim] -> [num_tokens, rank, head_dim]
++        z = torch.matmul(self.U.t().float(), o_fp32)
++        if self.tp_size > 1:
++            z = tensor_model_parallel_all_reduce(z)
++        out = o_fp32 + torch.matmul(self.V.float(), z)
++        return out.to(o.dtype)
+diff --git a/vllm_ascend/models/layer/attention/layer.py b/vllm_ascend/models/layer/attention/layer.py
+index 76876ee..63692b1 100644
+--- a/vllm_ascend/models/layer/attention/layer.py
++++ b/vllm_ascend/models/layer/attention/layer.py
+@@ -218,6 +218,14 @@ class DSAAttention(nn.Module, AttentionLayerBase):
+         if is_turboquant(vllm_config) and self.compress_ratio == 4:
+             cached_head_size = SLOT_BYTES
+         storage_block_size = dsv4_block_sizes(vllm_config)[vllm_config.cache_config.block_size][0][0]
++        hf_config = vllm_config.model_config.hf_config
++        if self.compress_ratio == 128 and getattr(hf_config, "model_type", None) == "ernie5_5_moe":
++            # Shrink only the compressed HCA page. Sharing DSA/Indexer or SWA
++            # geometry with the C128 storage page would change their kernels.
++            page = getattr(hf_config, "ernie_c128_page_size", storage_block_size)
++            if type(page) is not int or page not in (32, 64, 128):
++                raise ValueError("ernie_c128_page_size must be 32, 64, or 128.")
++            storage_block_size = page
+         # vLLM #51718 replaced MLAAttentionSpec.compress_ratio with
+         # AttentionSpec.tokens_per_state on main.
+         ratio_kwargs: dict[str, Any] = {"tokens_per_state": self.compress_ratio}
+diff --git a/vllm_ascend/ops/dsa.py b/vllm_ascend/ops/dsa.py
+index 0f3f21e..5a4d2dd 100644
+--- a/vllm_ascend/ops/dsa.py
++++ b/vllm_ascend/ops/dsa.py
+@@ -52,6 +52,8 @@ class DSAModules:
+     compressor: torch.nn.Module | None
+     swa_cache_layer: torch.nn.Module
+     indexer_rotary_emb: torch.nn.Module | None = None
++    vha: torch.nn.Module | None = None
++    o_gate: torch.nn.Module | None = None
+ 
+ 
+ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
+@@ -139,6 +141,8 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
+             attn_sink=self.attn_sink,
+             eps=self.eps,
+             swa_cache_layer=self.swa_cache_layer,
++            vha=dsa_modules.vha,
++            o_gate=dsa_modules.o_gate,
+         )
+ 
+         compilation_config = get_current_vllm_config().compilation_config
+diff --git a/vllm_ascend/patch/platform/patch_kv_cache_utils.py b/vllm_ascend/patch/platform/patch_kv_cache_utils.py
+index e29ef00..45174dd 100644
+--- a/vllm_ascend/patch/platform/patch_kv_cache_utils.py
++++ b/vllm_ascend/patch/platform/patch_kv_cache_utils.py
+@@ -34,6 +34,14 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
+     is_deepseek_v41_cache,
+     make_cache_groups,
+ )
++from vllm_ascend.models.ernie5_5.cache_config import (
++    get_ernie5_5_kv_cache_config,
++    get_ernie5_5_kv_cache_groups,
++    get_ernie5_5_max_memory_usage,
++    get_ernie5_5_pool_bytes_per_block,
++    is_ernie5_5_groups,
++    is_ernie5_5_model,
++)
+ from vllm_ascend.models.glm5next.cache_config import (
+     _get_glm5_next_cache_layout,
+     get_glm5_next_kv_cache_config,
+@@ -487,6 +495,8 @@ def _ascend_get_packed_kv_cache_groups(
+     kv_cache_spec: dict[str, KVCacheSpec],
+ ) -> list[KVCacheGroupSpec] | None:
+     """Preserve Ascend's DSV4 grouping on the live packed-group hook."""
++    if is_ernie5_5_model(vllm_config):
++        return get_ernie5_5_kv_cache_groups(vllm_config, kv_cache_spec)
+     if is_deepseek_v41_cache(kv_cache_spec):
+         grouped_specs = group_cache_specs(kv_cache_spec)
+         groups = make_cache_groups(grouped_specs)
+@@ -654,6 +664,8 @@ def _ascend_pool_bytes_per_block(  # type: ignore[misc]
+     layout, so using the upstream value changes ``num_blocks`` during the
+     re-plan and leaves ranks inconsistent.
+     """
++    if is_ernie5_5_model(vllm_config):
++        return get_ernie5_5_pool_bytes_per_block(kv_cache_groups)
+     if tq_cache.uses_turboquant_groups(kv_cache_groups):
+         return tq_cache.pool_bytes_per_block(kv_cache_groups)
+     if is_deepseek_v41_cache(kv_cache_groups):
+@@ -694,7 +706,7 @@ def _ascend_builder_pool_bytes_per_block(
+     use several backing tensors with different sizes, so their aggregate pool
+     size must be supplied directly through the builder hook.
+     """
+-    if _has_ascend_multi_allocation_kv_cache_layout(kv_cache_groups):
++    if is_ernie5_5_model(vllm_config) or _has_ascend_multi_allocation_kv_cache_layout(kv_cache_groups):
+         return _ascend_pool_bytes_per_block(vllm_config, kv_cache_groups)
+ 
+     # Keep upstream's one-block placement probe for layouts that use the
+@@ -713,6 +725,8 @@ if vllm_version_is("0.32.0"):
+         kv_cache_groups: list[KVCacheGroupSpec],
+     ) -> int:
+         """Keep the pre-#51718 DSV4 admission formula for its shared tuples."""
++        if is_ernie5_5_model(vllm_config):
++            return get_ernie5_5_max_memory_usage(vllm_config, kv_cache_groups)
+         if tq_cache.uses_turboquant_groups(kv_cache_groups):
+             return tq_cache.max_memory_usage(vllm_config, kv_cache_groups)
+         if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
+@@ -755,6 +769,8 @@ else:
+         else:
+             builder = None
+             vllm_config, kv_cache_groups = args
++        if is_ernie5_5_model(vllm_config):
++            return get_ernie5_5_max_memory_usage(vllm_config, kv_cache_groups)
+         if tq_cache.uses_turboquant_groups(kv_cache_groups):
+             return tq_cache.max_memory_usage(vllm_config, kv_cache_groups)
+         if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
+@@ -787,6 +803,8 @@ def _get_ascend_kv_cache_groups(
+     vllm_config: VllmConfig,
+     kv_cache_spec: dict[str, KVCacheSpec],
+ ) -> list[KVCacheGroupSpec]:
++    if is_ernie5_5_model(vllm_config):
++        return get_ernie5_5_kv_cache_groups(vllm_config, kv_cache_spec)
+     if any(is_glm5_next_cache_spec(spec) for spec in kv_cache_spec.values()):
+         return get_glm5_next_kv_cache_groups(vllm_config, kv_cache_spec)
+     groups = get_qwen4_exp_kv_cache_groups(vllm_config, kv_cache_spec, _orig_get_kv_cache_groups)
+@@ -817,6 +835,8 @@ def _ascend_get_kv_cache_config_from_groups(
+     )
+     if qwen_config is not None:
+         kv_cache_config = qwen_config
++    elif is_ernie5_5_model(vllm_config):
++        kv_cache_config = get_ernie5_5_kv_cache_config(vllm_config, kv_cache_groups, available_memory)
+     elif is_deepseek_v41_cache(kv_cache_groups):
+         kv_cache_config = get_deepseek_v41_kv_cache_config(vllm_config, kv_cache_groups, available_memory)
+     elif _get_glm5_next_cache_layout(kv_cache_groups) is not None:
+diff --git a/vllm_ascend/platform.py b/vllm_ascend/platform.py
+index 52ebf5b..789bc3c 100644
+--- a/vllm_ascend/platform.py
++++ b/vllm_ascend/platform.py
+@@ -470,7 +470,7 @@ class NPUPlatform(Platform):
+         # in logical units -- AscendDSAC128Backend reports 4096 for the same physical page.
+         # Phase 2 is for hybrid models, Phase 3 for mixed KV dtypes, and the mamba handling
+         # below is gated on mamba_cache_mode; none of those is a DeepSeek V4 configuration.
+-        if model_config is not None and model_config.hf_config.model_type == "deepseek_v4":
++        if model_config is not None and model_config.hf_config.model_type in ("deepseek_v4", "ernie5_5_moe"):
+             return
+ 
+         super().update_block_size_for_backend(vllm_config)
+diff --git a/vllm_ascend/quantization/configs/modelslim_config.py b/vllm_ascend/quantization/configs/modelslim_config.py
+index c78fb12..5b4a054 100644
+--- a/vllm_ascend/quantization/configs/modelslim_config.py
++++ b/vllm_ascend/quantization/configs/modelslim_config.py
+@@ -171,6 +171,11 @@ UPDATED_PACKED_MODULES_MAPPING: dict[str, dict[str, list[str]]] = {
+     # projection; sparse-MLA layers keep the DeepSeek-style q_a/kv_a pair.
+     # Native HF FP8 checkpoints leave the KDA projections in bf16 via
+     # modules_to_not_convert; this mapping is for ModelSlim w8a8 later.
++    "ernie5_5_moe": {
++        "gate_up_proj": ["gate_proj", "up_proj"],
++        "experts": ["experts.0.w1", "experts.0.w2", "experts.0.w3"],
++        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
++    },
+     "glm5_next": {
+         "gate_up_proj": ["gate_proj", "up_proj"],
+         "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
+@@ -694,6 +699,23 @@ class AscendModelSlimConfig(QuantizationConfig):
+             )
+             prefix = hf_to_vllm_mapper._map_name(prefix)
+ 
++        if model_type == "ernie5_5_moe":
++            if ".shared_experts." in prefix:
++                prefix = prefix.replace(".mlp.", ".block_sparse_moe.")
++                prefix = prefix.replace(".gate_proj", ".w1").replace(".up_proj", ".w3").replace(".down_proj", ".w2")
++            elif ".mlp." in prefix and not prefix.startswith("model.layers.0."):
++                prefix = prefix.replace(".mlp.", ".block_sparse_moe.")
++            if ".self_attn." in prefix:
++                prefix = (
++                    prefix.replace(".wq_a", ".linear_q_down_proj")
++                    .replace(".wq_b", ".linear_q_up_proj")
++                    .replace(".wkv", ".linear_kv_proj")
++                    .replace(".wo_a", ".linear_o_group_proj")
++                    .replace(".wo_b", ".o_proj")
++                    .replace(".indexer.linear_q_up_proj", ".core_attention.indexer.wq_b")
++                )
++            return prefix
++
+         if model_type in ("glm5_next", "glm5_next_text"):
+             candidate = None
+             if prefix.startswith("language_model.model."):
+diff --git a/vllm_ascend/worker/v2/attn_utils.py b/vllm_ascend/worker/v2/attn_utils.py
+index 0efef89..ed5fdaf 100644
+--- a/vllm_ascend/worker/v2/attn_utils.py
++++ b/vllm_ascend/worker/v2/attn_utils.py
+@@ -735,6 +735,12 @@ def _is_dsv4_model(vllm_config: VllmConfig) -> bool:
+     return hf_config is not None and hasattr(hf_config, "compress_ratios")
+ 
+ 
++def _is_ernie5_5_model(vllm_config: VllmConfig) -> bool:
++    model_config = getattr(vllm_config, "model_config", None)
++    hf_config = getattr(model_config, "hf_config", None) if model_config else None
++    return getattr(hf_config, "model_type", None) == "ernie5_5_moe"
++
++
+ def _get_attention_kv_cache_dims(
+     layer_name: str,
+     kv_cache_spec: AttentionSpec,
+@@ -1245,8 +1251,62 @@ def _allocate_kv_cache(
+     # shared-tuple backing and emits every KVCacheTensor as a view into it.
+     # Validate all descriptors before allocating so an unsupported geometry
+     # cannot partially materialize and then fall back to duplicate buffers.
++    if _is_ernie5_5_model(vllm_config):
++        num_blocks = kv_cache_config.num_blocks
++        non_indexer_descs = sorted(
++            (
++                d
++                for d in kv_cache_config.kv_cache_tensors
++                if (layers := get_kv_cache_tensor_layers(d))
++                and not isinstance(layer_kv_cache_spec[layers[0]], AscendSFAIndexerCacheSpec)
++            ),
++            key=lambda d: (d.offset, -d.block_stride),
++        )
++        cur_slot_start = -1
++        cur_slot_end = -1
++        cur_slot_backing: torch.Tensor | None = None
++        for descriptor in non_indexer_descs:
++            layers = get_kv_cache_tensor_layers(descriptor)
++            first_spec = layer_kv_cache_spec[layers[0]]
++            # Separate contiguous DSA RoPE (`k_pe`) descriptor emitted after slot descriptors.
++            if (
++                len(layers) == 1
++                and layers[0] in kv_cache_raw_tensors
++                and descriptor.block_stride < first_spec.page_size_bytes
++            ):
++                rope_tensor = _allocate_int8_cache_tensor(descriptor.size, alignment, device)
++                existing = kv_cache_raw_tensors[layers[0]]
++                kv_cache_raw_tensors[layers[0]] = (
++                    (*existing, rope_tensor) if isinstance(existing, tuple) else (existing, rope_tensor)
++                )
++                continue
++            slot_span = num_blocks * descriptor.block_stride
++            if cur_slot_backing is None or descriptor.offset < cur_slot_start or descriptor.offset >= cur_slot_end:
++                cur_slot_start = descriptor.offset
++                cur_slot_end = cur_slot_start + slot_span
++                cur_slot_backing = _allocate_int8_cache_tensor(slot_span, alignment, device)
++            in_slot_offset = descriptor.offset - cur_slot_start
++            for layer_idx, layer_name in enumerate(layers):
++                spec = layer_kv_cache_spec[layer_name]
++                page_span = (
++                    min(spec.page_size_bytes, descriptor.block_stride)
++                    if descriptor.block_stride > 0
++                    else spec.page_size_bytes
++                )
++                layer_size = (
++                    max(num_blocks - 1, 0) * descriptor.block_stride + page_span
++                    if num_blocks > 0
++                    else 0
++                )
++                start = in_slot_offset + layer_idx * descriptor.layer_stride
++                if start < 0 or start + layer_size > cur_slot_backing.numel():
++                    raise ValueError(
++                        f"ERNIE-5.5 KV cache view for {layer_name} exceeds slot backing allocation."
++                    )
++                kv_cache_raw_tensors[layer_name] = cur_slot_backing[start : start + layer_size]
++
+     dsv4_backing: torch.Tensor | None = None
+-    if is_dsv4_model:
++    if is_dsv4_model and not _is_ernie5_5_model(vllm_config):
+         tensor_sizes = {descriptor.size for descriptor in kv_cache_config.kv_cache_tensors}
+         if len(tensor_sizes) != 1:
+             raise ValueError("DeepSeek-V4 KV cache descriptors must share one backing allocation.")
+@@ -1335,7 +1395,7 @@ def _allocate_kv_cache(
+             layerwise_aliases.update({name: owner_name for name in shared_names[1:]})
+             shared_names = shared_names[:1]
+ 
+-        if dsv4_backing is not None:
++        if dsv4_backing is not None or all(name in kv_cache_raw_tensors for name in shared_names):
+             continue
+ 
+         if any(isinstance(layer_kv_cache_spec[name], AscendIndexerKPoolTailSpec) for name in shared_names):
+@@ -1346,7 +1406,7 @@ def _allocate_kv_cache(
+                 kv_cache_raw_tensors[layer_name] = raw_tensor
+             continue
+ 
+-        if is_dsv4_model:
++        if is_dsv4_model and not isinstance(layer_kv_cache_spec[shared_names[0]], AscendSFAIndexerCacheSpec):
+             # DSA reshapes it with its own page-strided layout below.
+             if vllm_config.kv_transfer_config is None:
+                 raw_tensor = torch.zeros(kv_cache_tensor.size, dtype=torch.int8, device=device)
+@@ -1438,7 +1498,7 @@ def _allocate_kv_cache(
+         # creates the V1-compatible contiguous state views and overlaps
+         # Attention K/V with the aligned tail of the same buffer.
+         contains_mamba = any(isinstance(layer_kv_cache_spec[layer_name], MambaSpec) for layer_name in shared_names)
+-        if contains_mamba or use_hybrid_layout:
++        if (contains_mamba or use_hybrid_layout) and not isinstance(example_spec, AscendSFAIndexerCacheSpec):
+             tensor_size = kv_cache_tensor.size
+             if vllm_config.kv_transfer_config is None:
+                 tensor = torch.zeros(tensor_size, dtype=torch.int8, device=device)
+@@ -1713,8 +1773,9 @@ def _reshape_kv_cache_v2(
+             name: descriptor.block_stride
+             for descriptor in kv_cache_config.kv_cache_tensors
+             for name in get_kv_cache_tensor_layers(descriptor)
++            if descriptor.block_stride >= layer_kv_cache_spec[name].page_size_bytes
+         }
+-        if is_dsv4_model and uses_turboquant_groups(kv_cache_config.kv_cache_groups)
++        if is_dsv4_model and (uses_turboquant_groups(kv_cache_config.kv_cache_groups) or _is_ernie5_5_model(vllm_config))
+         else {}
+     )
+ 
+@@ -1898,12 +1959,12 @@ def _reshape_kv_cache_v2(
+                 kv_caches[layer_name] = tuple(views) if is_index else views[0]
+                 continue
+ 
+-            if isinstance(group_spec, AscendSFAIndexerCacheSpec):
++            if isinstance(kv_cache_spec, AscendSFAIndexerCacheSpec):
+                 assert kv_cache_config is not None
+                 raw_cache = kv_cache_raw_tensors[layer_name]
+                 assert isinstance(raw_cache, tuple)
+ 
+-                if group_spec.scale_dim:
++                if kv_cache_spec.scale_dim:
+                     raw_k_tensor, raw_scale_tensor = raw_cache
+                     sum_page_size_bytes = raw_k_tensor.numel() + raw_scale_tensor.numel()
+                 else:
+@@ -1911,33 +1972,33 @@ def _reshape_kv_cache_v2(
+                     raw_scale_tensor = None
+                     sum_page_size_bytes = raw_k_tensor.numel()
+ 
+-                assert sum_page_size_bytes % group_spec.page_size_bytes == 0
+-                num_blocks = sum_page_size_bytes // group_spec.page_size_bytes
++                assert sum_page_size_bytes % kv_cache_spec.page_size_bytes == 0
++                num_blocks = sum_page_size_bytes // kv_cache_spec.page_size_bytes
+                 assert num_blocks >= kv_cache_config.num_blocks
+                 # Page-size unification can make one manager block span several
+                 # kernel pages. Match the kernel block table without copying KV.
+-                num_kernel_blocks = num_blocks * group_spec.block_size // kernel_block_size
++                num_kernel_blocks = num_blocks * kv_cache_spec.block_size // kernel_block_size
+ 
+                 kv_cache_shape = group.backend.get_kv_cache_shape(
+-                    num_kernel_blocks * group_spec.sfa_dcp_replicated_indexer_size,
++                    num_kernel_blocks * kv_cache_spec.sfa_dcp_replicated_indexer_size,
+                     kernel_block_size,
+-                    group_spec.num_kv_heads,
+-                    group_spec.head_size,
++                    kv_cache_spec.num_kv_heads,
++                    kv_cache_spec.head_size,
+                 )
+ 
+-                indexer_k_cache = raw_k_tensor.view(group_spec.dtype).view(kv_cache_shape)
++                indexer_k_cache = raw_k_tensor.view(kv_cache_spec.dtype).view(kv_cache_shape)
+                 if raw_scale_tensor is None:
+                     kv_caches[layer_name] = (indexer_k_cache,)
+                 else:
+                     indexer_scale_cache_shape = group.backend.get_kv_cache_shape(
+-                        num_kernel_blocks * group_spec.sfa_dcp_replicated_indexer_size,
++                        num_kernel_blocks * kv_cache_spec.sfa_dcp_replicated_indexer_size,
+                         kernel_block_size,
+-                        group_spec.num_kv_heads,
+-                        group_spec.scale_dim,
++                        kv_cache_spec.num_kv_heads,
++                        kv_cache_spec.scale_dim,
+                     )
+-                    if group_spec.cache_sparse_li_c4:
+-                        indexer_scale_cache_shape = (*indexer_scale_cache_shape[:-1], group_spec.scale_dim // 2, 2)
+-                    indexer_scale_cache = raw_scale_tensor.view(group_spec.scale_dtype).view(indexer_scale_cache_shape)
++                    if kv_cache_spec.cache_sparse_li_c4:
++                        indexer_scale_cache_shape = (*indexer_scale_cache_shape[:-1], kv_cache_spec.scale_dim // 2, 2)
++                    indexer_scale_cache = raw_scale_tensor.view(kv_cache_spec.scale_dtype).view(indexer_scale_cache_shape)
+                     kv_caches[layer_name] = (indexer_k_cache, indexer_scale_cache)
+ 
+                 continue
+@@ -2008,16 +2069,25 @@ def _reshape_kv_cache_v2(
+                     kernel_block_size * get_kv_cache_compression_ratio(kv_cache_spec),
+                 )
+                 continue
+-            if is_dsv4_model and isinstance(kv_cache_spec, (AscendMLAAttentionSpec, AscendSlidingWindowMLASpec)):
++            if (
++                is_dsv4_model
++                and isinstance(kv_cache_spec, (AscendMLAAttentionSpec, AscendSlidingWindowMLASpec))
++                and not (
++                    _is_ernie5_5_model(vllm_config)
++                    and isinstance(kv_cache_spec, AscendMLAAttentionSpec)
++                    and getattr(kv_cache_spec, "model_version", None) != "deepseek_v4"
++                )
++            ):
+                 if not isinstance(raw_cache, torch.Tensor):
+                     raise ValueError(f"DSA cache for {layer_name} must use one raw tensor.")
+-                kv_caches[layer_name] = _view_dsv4_cache(
++                _views = _view_dsv4_cache(
+                     raw_cache,
+                     kv_cache_spec,
+                     group.backend,
+                     kv_cache_config,
+                     dsv4_page_strides.get(layer_name),
+                 )
++                kv_caches[layer_name] = _views[0] if len(_views) == 1 else tuple(_views)
+                 continue
+ 
+             if isinstance(kv_cache_spec, MambaSpec):
+diff --git a/vllm_ascend/worker/v2/spec_decode/dflash/aclgraph.py b/vllm_ascend/worker/v2/spec_decode/dflash/aclgraph.py
+index 170ed29..d177804 100644
+--- a/vllm_ascend/worker/v2/spec_decode/dflash/aclgraph.py
++++ b/vllm_ascend/worker/v2/spec_decode/dflash/aclgraph.py
+@@ -15,6 +15,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManag
+ from vllm.v1.worker.utils import AttentionGroup
+ 
+ from vllm_ascend.ascend_forward_context import _EXTRA_CTX
++from vllm_ascend.attention.dsa_v1 import AscendDSABackend
+ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
+ from vllm_ascend.compilation.acl_graph import (
+     set_draft_graph_params,
+@@ -107,6 +108,10 @@ class DFlashAclGraphManager(DFlashCudaGraphManager):
+         )
+         if use_updatable_graph(attn_backend):
+             return self._updatable_graph_replay(desc, draft_attn_metadatas)
++        elif issubclass(attn_backend, AscendDSABackend):
++            # DSA/SWA draft metadata buffers are updated in place by build_draft_attn_metadatas;
++            # AscendDSAAttentionImpl.update_graph_params is a no-op.
++            return super().run_fullgraph(desc)
+         else:
+             # This will be removed once the refactoring is fully complete.
+             return self._graph_replay(desc, attn_backend, num_tokens, draft_attn_metadatas)
+diff --git a/vllm_ascend/worker/v2/spec_decode/dspark/speculator.py b/vllm_ascend/worker/v2/spec_decode/dspark/speculator.py
+index 2040df5..c298c24 100644
+--- a/vllm_ascend/worker/v2/spec_decode/dspark/speculator.py
++++ b/vllm_ascend/worker/v2/spec_decode/dspark/speculator.py
+@@ -34,6 +34,7 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
+ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
+ 
+ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
++from vllm_ascend.attention.dsa_v1 import AscendDSABackend
+ from vllm_ascend.attention.mla_v1 import AscendMLABackend
+ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
+     DSparkContextChunk,
+@@ -135,6 +136,12 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
+ 
+         model.compute_draft_logits = aligned
+ 
++    def _sample_logits(self, logits, idx_map, sample_pos, step):
++        postprocess = getattr(self.model, "postprocess_draft_logits", None)
++        if postprocess is not None:
++            logits = postprocess(logits)
++        return super()._sample_logits(logits, idx_map, sample_pos, step)
++
+     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+         if self.speculative_config.enforce_eager:
+             cudagraph_mode = CUDAGraphMode.NONE
+@@ -253,6 +260,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
+                 self.attn_architecture = "GQA"
+             else:
+                 self.attn_architecture = None
++                if issubclass(backend, AscendDSABackend):
++                    self.supports_decode_metadata_update = True
+             dflash_speculator.prepare_dflash_inputs = prepare_dflash_inputs_factory(  # type: ignore[call-arg]
+                 self.vllm_config.cache_config.block_size,
+                 block_tables,
+@@ -376,6 +385,11 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
+             self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)
+         return attn_metadata
+ 
++    def _update_draft_decode_metadata(self, attn_metadata, num_reqs: int) -> None:
++        if self.attn_architecture is None:
++            return
++        super()._update_draft_decode_metadata(attn_metadata, num_reqs)
++
+     def _update_draft_attn_metadata(self, attn_metadata, num_reqs_padded):
+         """Match FULL-graph query lengths to the padded request count."""
+         query_lens_list = [(i + 1) * self.num_query_per_req for i in range(num_reqs_padded)]
